@@ -25649,6 +25649,86 @@ func TestValidateCustomProvider_BaseProviderTypes(t *testing.T) {
 	assert.Contains(t, err.Error(), "unsupported base_provider_type")
 }
 
+func TestValidateCustomProvider_ReplayCompatibilityAllowlist(t *testing.T) {
+	config := configstore.ProviderConfig{CustomProviderConfig: &schemas.CustomProviderConfig{
+		BaseProviderType:                schemas.OpenAI,
+		OmitReplayReasoningIDsForModels: []string{"muse-spark-1.3-contributor"},
+	}}
+	require.NoError(t, ValidateCustomProvider(config, "replay-fixture"))
+	require.Error(t, ValidateCustomProvider(config, schemas.OpenAI), "standard providers cannot carry custom provider config")
+	config.CustomProviderConfig.OmitReplayReasoningIDsForModels = []string{"*"}
+	require.Error(t, ValidateCustomProvider(config, "replay-fixture"), "wildcard model selectors must fail config validation")
+}
+
+func TestNativeOpencodeReplayCompatibilityValidation(t *testing.T) {
+	decodeConfig := func(raw string) configstore.ProviderConfig {
+		t.Helper()
+		var config configstore.ProviderConfig
+		require.NoError(t, json.Unmarshal([]byte(raw), &config))
+		return config
+	}
+	valid := decodeConfig(`{"openai_config":{"omit_replay_reasoning_ids_for_models":["muse-spark-1.3-contributor"]}}`)
+	require.NoError(t, ValidateCustomProvider(valid, schemas.OpencodeGo))
+	for _, provider := range []schemas.ModelProvider{schemas.OpencodeZen, schemas.OpenAI, schemas.Fireworks, "custom-provider"} {
+		require.Error(t, ValidateCustomProvider(valid, provider), "native replay opt-in must be opencode-go-only")
+	}
+	for _, models := range [][]string{{"*"}, {"muse?"}, {"muse spark"}, {"x", "x"}, {strings.Repeat("x", 257)}, make([]string, 65)} {
+		encoded, err := json.Marshal(map[string]interface{}{
+			"openai_config": map[string]interface{}{"omit_replay_reasoning_ids_for_models": models},
+		})
+		require.NoError(t, err)
+		require.Error(t, ValidateCustomProvider(decodeConfig(string(encoded)), schemas.OpencodeGo), "invalid native allowlist must fail validation")
+	}
+}
+
+func TestNativeOpencodeReplayCompatibilityChangesProviderConfigHash(t *testing.T) {
+	var enabled, disabled configstore.ProviderConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"openai_config":{"omit_replay_reasoning_ids_for_models":["muse-spark-1.3-contributor"]}}`), &enabled))
+	require.NoError(t, json.Unmarshal([]byte(`{"openai_config":{}}`), &disabled))
+	enabledHash, err := enabled.GenerateConfigHash(string(schemas.OpencodeGo))
+	require.NoError(t, err)
+	disabledHash, err := disabled.GenerateConfigHash(string(schemas.OpencodeGo))
+	require.NoError(t, err)
+	require.NotEqual(t, disabledHash, enabledHash, "changing the native replay allowlist must update the persisted provider config hash")
+}
+
+func TestNativeOpencodeReplayCompatibilityUpdateValidation(t *testing.T) {
+	decodeConfig := func(raw string) configstore.ProviderConfig {
+		t.Helper()
+		var config configstore.ProviderConfig
+		require.NoError(t, json.Unmarshal([]byte(raw), &config))
+		return config
+	}
+	oldConfig := decodeConfig(`{"openai_config":{"disable_store":true}}`)
+	valid := decodeConfig(`{"openai_config":{"omit_replay_reasoning_ids_for_models":["muse-spark-1.3-contributor"]}}`)
+	require.NoError(t, ValidateCustomProviderUpdate(valid, oldConfig, schemas.OpencodeGo))
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		config   configstore.ProviderConfig
+	}{
+		{
+			name:     "wildcard",
+			provider: schemas.OpencodeGo,
+			config:   decodeConfig(`{"openai_config":{"omit_replay_reasoning_ids_for_models":["*"]}}`),
+		},
+		{
+			name:     "non-go provider",
+			provider: schemas.OpenAI,
+			config:   valid,
+		},
+		{
+			name:     "custom provider alias",
+			provider: schemas.OpencodeGo,
+			config:   decodeConfig(`{"custom_provider_config":{"base_provider_type":"openai"},"openai_config":{"omit_replay_reasoning_ids_for_models":["muse-spark-1.3-contributor"]}}`),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Error(t, ValidateCustomProviderUpdate(tc.config, configstore.ProviderConfig{}, tc.provider))
+		})
+	}
+}
+
 // TestValidateCustomProviderUpdate_ConvertsReservedName pins that a custom provider
 // whose name has since become a standard provider (one created as "cloudflare" before
 // the first-party provider shipped) can drop custom_provider_config, converting it in

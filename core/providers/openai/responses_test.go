@@ -5780,3 +5780,38 @@ func TestToOpenAIResponsesRequest_MessageItemWithEncryptedContent(t *testing.T) 
 		})
 	}
 }
+
+func TestReplayCompatibilityRetainsEncryptedReasoningForUnknownCustomModel(t *testing.T) {
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	request := &schemas.BifrostResponsesRequest{
+		Provider:                   "replay-fixture",
+		Model:                      "private-custom-model",
+		PreserveStatelessReasoning: true,
+		Input: []schemas.ResponsesMessage{{
+			Type: &reasoningType,
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary:          []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "planning"}},
+				EncryptedContent: schemas.Ptr("opaque-ciphertext"),
+			},
+		}},
+	}
+
+	wire, err := sonic.Marshal(ToOpenAIResponsesRequest(nil, request))
+	require.NoError(t, err)
+	var payload struct {
+		Input []struct {
+			ID               *string `json:"id"`
+			EncryptedContent string  `json:"encrypted_content"`
+			Summary          []struct {
+				Text string `json:"text"`
+			} `json:"summary"`
+		} `json:"input"`
+	}
+	require.NoError(t, sonic.Unmarshal(wire, &payload))
+	require.Len(t, payload.Input, 1)
+	require.Nil(t, payload.Input[0].ID)
+	require.Equal(t, "opaque-ciphertext", payload.Input[0].EncryptedContent)
+	require.Len(t, payload.Input[0].Summary, 1)
+	require.Equal(t, "planning", payload.Input[0].Summary[0].Text)
+	require.Nil(t, request.Input[0].ID)
+}

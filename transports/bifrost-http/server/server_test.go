@@ -3203,3 +3203,141 @@ func TestGatewayServerOversizedBodyAnswered413BeforeBody(t *testing.T) {
 		t.Error("handler ran for an oversized body")
 	}
 }
+
+func TestHTTPShutdownHonorsDeadlineForIdleTCPConnection(t *testing.T) {
+	server, listener, serveDone := startHTTPShutdownTestServer(t, func(*fasthttp.RequestCtx) {})
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = conn.Close()
+		_ = listener.Close()
+		select {
+		case <-serveDone:
+		case <-time.After(time.Second):
+			t.Error("test HTTP server did not stop")
+		}
+	})
+	require.Eventually(t, func() bool { return server.GetOpenConnectionsCount() > 0 }, time.Second, time.Millisecond)
+
+	const timeout = 75 * time.Millisecond
+	started := time.Now()
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- shutdownHTTPServer(server, timeout) }()
+
+	var shutdownErr error
+	select {
+	case shutdownErr = <-shutdownDone:
+	case <-time.After(300 * time.Millisecond):
+		_ = conn.Close()
+		select {
+		case <-shutdownDone:
+		case <-time.After(time.Second):
+			t.Fatal("shutdown did not return after the idle connection was closed")
+		}
+		t.Fatal("shutdownHTTPServer did not honor its timeout for an idle TCP connection")
+	}
+
+	_ = conn.Close()
+	assert.ErrorIs(t, shutdownErr, context.DeadlineExceeded)
+	assert.Less(t, time.Since(started), 500*time.Millisecond, "shutdown should return promptly after its deadline")
+}
+
+func TestHTTPShutdownWaitsForActiveRequestAndClosesIdleKeepalive(t *testing.T) {
+	activeStarted := make(chan struct{})
+	activeRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseActive := func() { releaseOnce.Do(func() { close(activeRelease) }) }
+	server, listener, serveDone := startHTTPShutdownTestServer(t, func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) == "/active" {
+			close(activeStarted)
+			<-activeRelease
+			ctx.SetStatusCode(fasthttp.StatusOK)
+			ctx.SetBodyString("finished")
+			return
+		}
+		ctx.SetStatusCode(fasthttp.StatusNoContent)
+	})
+	idleTransport := &http.Transport{}
+	idleClient := &http.Client{Transport: idleTransport}
+	activeTransport := &http.Transport{DisableKeepAlives: true}
+	activeClient := &http.Client{Transport: activeTransport}
+	t.Cleanup(func() {
+		releaseActive()
+		idleTransport.CloseIdleConnections()
+		activeTransport.CloseIdleConnections()
+		_ = listener.Close()
+		select {
+		case <-serveDone:
+		case <-time.After(time.Second):
+			t.Error("test HTTP server did not stop")
+		}
+	})
+
+	idleResp, err := idleClient.Get("http://" + listener.Addr().String() + "/idle")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNoContent, idleResp.StatusCode)
+	require.NoError(t, idleResp.Body.Close())
+	require.Eventually(t, func() bool { return server.GetOpenConnectionsCount() >= 1 }, time.Second, time.Millisecond)
+
+	activeDone := make(chan error, 1)
+	go func() {
+		resp, err := activeClient.Get("http://" + listener.Addr().String() + "/active")
+		if err != nil {
+			activeDone <- err
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			activeDone <- fmt.Errorf("active request status = %d, want %d", resp.StatusCode, http.StatusOK)
+			return
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			activeDone <- err
+			return
+		}
+		if string(body) != "finished" {
+			activeDone <- fmt.Errorf("active request body = %q, want %q", body, "finished")
+			return
+		}
+		activeDone <- nil
+	}()
+	select {
+	case <-activeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("active request did not reach the handler")
+	}
+	require.Eventually(t, func() bool { return server.GetOpenConnectionsCount() >= 2 }, time.Second, time.Millisecond)
+
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- shutdownHTTPServer(server, time.Second) }()
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("shutdown returned before the active request finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	releaseActive()
+	select {
+	case err := <-shutdownDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after the active request completed")
+	}
+	select {
+	case err := <-activeDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("active request did not finish")
+	}
+}
+
+func startHTTPShutdownTestServer(t *testing.T, handler fasthttp.RequestHandler) (*fasthttp.Server, net.Listener, <-chan error) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &fasthttp.Server{Handler: handler}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	return server, listener, serveDone
+}

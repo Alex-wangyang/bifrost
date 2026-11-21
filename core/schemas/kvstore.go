@@ -12,6 +12,12 @@ type KVStore interface {
 	Delete(key string) (bool, error)
 }
 
+// ConditionalStringKVStore optionally replaces an existing string only when
+// it still equals expected. Implementations must not create missing entries.
+type ConditionalStringKVStore interface {
+	CompareAndSwapStringWithTTL(key, expected, replacement string, ttl time.Duration) (bool, error)
+}
+
 const (
 	DefaultSessionStickyTTL = time.Hour
 )

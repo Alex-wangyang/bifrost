@@ -5,6 +5,7 @@ package opencode
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -50,6 +51,13 @@ func newOpencodeProvider(
 	logger schemas.Logger,
 	fallbackResponsesToChat bool,
 ) (*opencodeProvider, error) {
+	if err := config.OpenAIConfig.ValidateReplayCompatibility(providerKey); err != nil {
+		return nil, err
+	}
+	if providerKey == schemas.OpencodeGo && config.OpenAIConfig != nil &&
+		len(config.OpenAIConfig.OmitReplayReasoningIDsForModels) > 0 && config.CustomProviderConfig != nil {
+		return nil, fmt.Errorf("omit_replay_reasoning_ids_for_models cannot be combined with custom_provider_config for opencode-go")
+	}
 	config.CheckAndSetDefaults()
 
 	requestTimeout := time.Second * time.Duration(config.NetworkConfig.DefaultRequestTimeoutInSeconds)

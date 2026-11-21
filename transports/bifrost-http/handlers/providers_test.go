@@ -21,6 +21,7 @@ import (
 	governanceplugin "github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 // mockModelsManager returns stable filtered and unfiltered model lists for handler tests.
@@ -1216,6 +1217,143 @@ func TestUpdateProvider_PassesThroughForEmptyOrAbsentKeys(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyProviderConfigUpdates_OpenAIConfigPresenceSemantics(t *testing.T) {
+	old := &schemas.OpenAIConfig{
+		DisableStore:                    true,
+		OmitReplayReasoningIDsForModels: []string{"old-model"},
+	}
+	for _, tc := range []struct {
+		name       string
+		body       string
+		payload    *schemas.OpenAIConfig
+		wantConfig *schemas.OpenAIConfig
+	}{
+		{
+			name:       "absent preserves the saved object",
+			body:       `{"network_config":{}}`,
+			wantConfig: old,
+		},
+		{
+			name: "present block replaces wholesale and accepts a valid update",
+			body: `{"openai_config":{"disable_store":false,"omit_replay_reasoning_ids_for_models":["new-model"]}}`,
+			payload: &schemas.OpenAIConfig{
+				OmitReplayReasoningIDsForModels: []string{"new-model"},
+			},
+			wantConfig: &schemas.OpenAIConfig{OmitReplayReasoningIDsForModels: []string{"new-model"}},
+		},
+		{
+			name: "explicit null clears the saved object",
+			body: `{"openai_config":null}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := configstore.ProviderConfig{OpenAIConfig: old}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(tc.body), &fields); err != nil {
+				t.Fatal(err)
+			}
+			applyProviderConfigUpdates(&config, &providerUpdatePayload{OpenAIConfig: tc.payload}, fields)
+			if !reflect.DeepEqual(config.OpenAIConfig, tc.wantConfig) {
+				t.Fatalf("OpenAI config = %#v, want %#v", config.OpenAIConfig, tc.wantConfig)
+			}
+		})
+	}
+}
+
+func TestUpdateProvider_NativeOpencodeReplayRejectsBeforePersistence(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	for _, tc := range []struct {
+		name                 string
+		provider             schemas.ModelProvider
+		models               []string
+		customProviderConfig *schemas.CustomProviderConfig
+	}{
+		{name: "wildcard on opencode-go", provider: schemas.OpencodeGo, models: []string{"*"}},
+		{name: "native option on openai", provider: schemas.OpenAI, models: []string{"muse-spark-1.3-contributor"}},
+		{
+			name:                 "native option with preserved custom config",
+			provider:             schemas.OpencodeGo,
+			models:               []string{"muse-spark-1.3-contributor"},
+			customProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := configstore.ProviderConfig{
+				NetworkConfig:            &schemas.NetworkConfig{},
+				ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 1},
+				OpenAIConfig:             &schemas.OpenAIConfig{DisableStore: true},
+				CustomProviderConfig:     tc.customProviderConfig,
+			}
+			durableStore := &recordingProviderConfigStore{
+				configs: map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: old},
+			}
+			store := &lib.Config{
+				ClientConfig: &configstore.ClientConfig{},
+				ConfigStore:  durableStore,
+				Providers:    map[schemas.ModelProvider]configstore.ProviderConfig{},
+			}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account: lib.NewBaseAccount(store),
+				Logger:  bifrost.NewNoOpLogger(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Shutdown)
+			store.SetBifrostClient(client)
+			store.Providers[tc.provider] = old
+			h := &ProviderHandler{
+				inMemoryStore: store,
+				modelsManager: &mockModelsManager{},
+			}
+			body, err := json.Marshal(map[string]interface{}{
+				"network_config":              map[string]interface{}{},
+				"concurrency_and_buffer_size": map[string]interface{}{"concurrency": 1, "buffer_size": 1},
+				"openai_config": map[string]interface{}{
+					"disable_store":                        false,
+					"omit_replay_reasoning_ids_for_models": tc.models,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx := &fasthttp.RequestCtx{}
+			reqCtx.Request.Header.SetMethod(fasthttp.MethodPut)
+			reqCtx.Request.SetRequestURI("/api/providers/" + string(tc.provider))
+			reqCtx.Request.SetBody(body)
+			reqCtx.SetUserValue("provider", string(tc.provider))
+			h.updateProvider(reqCtx)
+			if reqCtx.Response.StatusCode() != fasthttp.StatusBadRequest {
+				t.Errorf("status=%d, want 400: %s", reqCtx.Response.StatusCode(), reqCtx.Response.Body())
+			}
+			cached := h.inMemoryStore.Providers[tc.provider]
+			if !reflect.DeepEqual(cached, old) {
+				t.Errorf("invalid update changed in-memory config: got %#v want %#v", cached, old)
+			}
+			if durableStore.updates != 0 || !reflect.DeepEqual(durableStore.configs[tc.provider], old) {
+				t.Errorf("invalid update reached durable store: updates=%d config=%#v", durableStore.updates, durableStore.configs[tc.provider])
+			}
+		})
+	}
+}
+
+type recordingProviderConfigStore struct {
+	configstore.ConfigStore
+	configs map[schemas.ModelProvider]configstore.ProviderConfig
+	updates int
+}
+
+func (s *recordingProviderConfigStore) ExecuteTransaction(_ context.Context, fn func(tx *gorm.DB) error) error {
+	return fn(nil)
+}
+
+func (s *recordingProviderConfigStore) UpdateProvider(_ context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig, _ ...*gorm.DB) error {
+	s.updates++
+	s.configs[provider] = config
+	return nil
 }
 
 // TestProviderHandler_RejectsUnrestorableMaskedHeaders checks that update and add return 400

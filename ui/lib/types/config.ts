@@ -629,6 +629,7 @@ export interface AllowedRequests {
 
 // CustomProviderConfig matching Go's schemas.CustomProviderConfig
 export interface CustomProviderConfig {
+	omit_replay_reasoning_ids_for_models?: string[];
 	base_provider_type: KnownProvider;
 	is_key_less?: boolean;
 	does_not_send_done_marker?: boolean;
@@ -640,6 +641,7 @@ export interface CustomProviderConfig {
 // OpenAIConfig holds OpenAI-specific provider configuration.
 export interface OpenAIConfig {
 	disable_store?: boolean;
+	omit_replay_reasoning_ids_for_models?: string[];
 }
 
 // CacheControlInjectionPoint names one place to add a cache breakpoint.

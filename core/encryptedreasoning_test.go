@@ -1650,6 +1650,31 @@ func TestIsEncryptedReasoningRejection(t *testing.T) {
 	}
 }
 
+func TestIsReasoningItemIDRejection(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		message string
+		want    bool
+	}{
+		{"referenced reasoning item not found or expired", 400, "Referenced reasoning item 'rs_1' was not found or has expired.", true},
+		{"referenced reasoning item expired", 400, "Referenced reasoning item rs_1 has expired", true},
+		{"unrelated missing item", 400, "Referenced file item file_1 was not found", false},
+		{"server error", 500, "Referenced reasoning item rs_1 was not found", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := &schemas.BifrostError{StatusCode: schemas.Ptr(tt.status), Error: &schemas.ErrorField{Message: tt.message}}
+			if got := isReasoningItemIDRejection(err); got != tt.want {
+				t.Fatalf("isReasoningItemIDRejection(%q) = %v, want %v", tt.message, got, tt.want)
+			}
+		})
+	}
+	if isReasoningItemIDRejection(nil) {
+		t.Fatal("nil error must not trigger a reasoning item ID retry")
+	}
+}
+
 // Regression test for the production sequence a Claude Code session hit when its
 // Azure primary was saturated. Reconstructed from the request logs, which record
 // four attempts on azure/gpt-5.6-sol (all HTTP 429), a transition to
@@ -1758,6 +1783,101 @@ func configureUpstream(account *MockAccount, provider schemas.ModelProvider, key
 	account.configs[provider].NetworkConfig.RetryBackoffInitial = time.Millisecond
 	account.configs[provider].NetworkConfig.RetryBackoffMax = 2 * time.Millisecond
 	account.SetKeysForProvider(provider, []schemas.Key{key})
+}
+
+// TestResponsesRetryDropsOnlyNonReplayableReasoningItemID verifies the
+// same-key repair for an OpenAI-compatible backend that cannot resolve a
+// previously issued Responses reasoning item ID.
+func TestResponsesRetryDropsOnlyNonReplayableReasoningItemID(t *testing.T) {
+	const (
+		reasoningID      = "rs_provider:rs_turn"
+		encryptedContent = "opaque-stateless-reasoning"
+		refusalBody      = `{"error":{"type":"invalid_request_error","message":"Referenced reasoning item 'rs_provider:rs_turn' was not found or has expired."}}`
+	)
+
+	upstream := newRecordingServer(func(attempt int, w http.ResponseWriter) {
+		if attempt == 1 {
+			writeJSON(w, http.StatusBadRequest, refusalBody)
+			return
+		}
+		writeJSON(w, http.StatusOK, successBody)
+	})
+	defer upstream.Close()
+
+	account := NewMockAccount()
+	configureUpstream(account, schemas.OpenAI, "stateless-responses", upstream.URL, 0)
+	client := newStreamTestClient(t, account)
+
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+	resp, bifrostErr := client.ResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-5.6-sol",
+		Input: []schemas.ResponsesMessage{
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{
+					ContentStr: schemas.Ptr("continue after the tool result"),
+				},
+			},
+			{
+				ID:   schemas.Ptr(reasoningID),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				ResponsesReasoning: &schemas.ResponsesReasoning{
+					Summary: []schemas.ResponsesReasoningSummary{
+						{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "planning the next turn"},
+					},
+					EncryptedContent: schemas.Ptr(encryptedContent),
+				},
+			},
+		},
+	})
+
+	if bifrostErr != nil {
+		t.Fatalf("expected the reasoning item ID repair to succeed, got %s", bifrostErr.Error.Message)
+	}
+	if resp == nil {
+		t.Fatal("expected a response from the repaired retry")
+	}
+
+	bodies := upstream.snapshot()
+	if len(bodies) != 2 {
+		t.Fatalf("upstream attempts = %d, want 2 (refusal + id-less retry)", len(bodies))
+	}
+	if !strings.Contains(bodies[0], reasoningID) || !strings.Contains(bodies[0], encryptedContent) {
+		t.Fatalf("first attempt did not reproduce the replayed reasoning item: %s", bodies[0])
+	}
+	if strings.Contains(bodies[1], reasoningID) {
+		t.Errorf("repaired retry still carries the rejected reasoning item ID: %s", bodies[1])
+	}
+	for _, preserved := range []string{encryptedContent, "planning the next turn"} {
+		if !strings.Contains(bodies[1], preserved) {
+			t.Errorf("repaired retry dropped %q: %s", preserved, bodies[1])
+		}
+	}
+}
+
+func TestStripResponsesReasoningItemIDsRewritesRawPassthrough(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	req := newEncryptedReasoningRequest("opaque-stateless-reasoning")
+	req.ResponsesRequest.RawRequestBody = []byte(`{"model":"fixture","input":[` +
+		`{"type":"message","id":"msg_keep","role":"user","content":"continue"},` +
+		`{"type":"reasoning","id":"rs_drop","summary":[{"type":"summary_text","text":"planning"}],"encrypted_content":"opaque-stateless-reasoning","provider_field":7}` +
+		`]}`)
+
+	if !stripResponsesReasoningItemIDs(ctx, req) {
+		t.Fatal("expected raw passthrough body to be rewritten")
+	}
+	body := string(req.ResponsesRequest.RawRequestBody)
+	if strings.Contains(body, `"rs_drop"`) {
+		t.Fatalf("reasoning item ID was not removed: %s", body)
+	}
+	for _, preserved := range []string{`"msg_keep"`, `"opaque-stateless-reasoning"`, `"provider_field":7`, `"planning"`} {
+		if !strings.Contains(body, preserved) {
+			t.Errorf("ID-only rewrite lost %s: %s", preserved, body)
+		}
+	}
 }
 
 // TestResponsesFallbackHealsEncryptedContentRefusal walks the logged production
@@ -3383,5 +3503,27 @@ func TestStripUnverifiableReasoning_ChatShape_GeminiToolCallIDSignature(t *testi
 	// A second call finds nothing left and must not buy another upstream attempt.
 	if stripUnverifiableReasoning(nil, req) {
 		t.Error("expected no change once the ids are bare")
+	}
+}
+
+func TestStripResponsesReasoningItemIDsPreservesOtherItemTypes(t *testing.T) {
+	for _, kind := range []*schemas.ResponsesMessageType{schemas.Ptr(schemas.ResponsesMessageTypeMessage), schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), nil} {
+		input := []schemas.ResponsesMessage{
+			{ID: schemas.Ptr("rs_expired"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("cipher")}},
+			{ID: schemas.Ptr("other_preserved"), Type: kind, ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: schemas.Ptr("other-cipher")}},
+		}
+		req := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Input: input}}
+		if !stripResponsesReasoningItemIDs(nil, req) {
+			t.Fatal("reasoning ID was not removed")
+		}
+		if req.ResponsesRequest.Input[0].ID != nil {
+			t.Fatal("reasoning ID survived")
+		}
+		if req.ResponsesRequest.Input[1].ID == nil || *req.ResponsesRequest.Input[1].ID != "other_preserved" {
+			t.Fatal("non-reasoning item ID changed")
+		}
+		if input[0].ID == nil || *input[0].ID != "rs_expired" {
+			t.Fatal("caller input changed")
+		}
 	}
 }

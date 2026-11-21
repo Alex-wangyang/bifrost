@@ -375,6 +375,105 @@ func BenchmarkBifrostResponsesStreamResponseMarshalReasoningDelta(b *testing.B) 
 	}
 }
 
+func TestBifrostResponsesStreamCreatedNormalizesEmptyTruncation(t *testing.T) {
+	tests := []struct {
+		name       string
+		truncation *string
+		want       string
+	}{
+		{name: "missing", want: "disabled"},
+		{name: "empty", truncation: Ptr(""), want: "disabled"},
+		{name: "auto", truncation: Ptr("auto"), want: "auto"},
+		{name: "disabled", truncation: Ptr("disabled"), want: "disabled"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := &BifrostResponsesStreamResponse{
+				Type: ResponsesStreamResponseTypeCreated,
+				Response: &BifrostResponsesResponse{
+					Truncation: tt.truncation,
+				},
+			}
+
+			defaulted := resp.WithDefaults()
+			if defaulted == nil || defaulted.Response == nil || defaulted.Response.Truncation == nil {
+				t.Fatalf("expected response.created truncation to be defaulted, got %#v", defaulted)
+			}
+			if got := *defaulted.Response.Truncation; got != tt.want {
+				t.Fatalf("expected truncation %q, got %q", tt.want, got)
+			}
+		})
+	}
+}
+
+func TestBifrostResponsesOutputItemAddedDefaultsMessageContentToArray(t *testing.T) {
+	itemType := ResponsesMessageTypeMessage
+	source := &BifrostResponsesStreamResponse{
+		Type: ResponsesStreamResponseTypeOutputItemAdded,
+		Item: &ResponsesMessage{
+			ID:   Ptr("msg_1"),
+			Type: &itemType,
+			Role: Ptr(ResponsesInputMessageRoleAssistant),
+		},
+	}
+
+	normalized := source.WithDefaults()
+	encoded, err := Marshal(normalized)
+	if err != nil {
+		t.Fatalf("marshal normalized output_item.added: %v", err)
+	}
+
+	var wire map[string]any
+	if err := Unmarshal(encoded, &wire); err != nil {
+		t.Fatalf("decode normalized output_item.added: %v", err)
+	}
+	item := wire["item"].(map[string]any)
+	content, ok := item["content"].([]any)
+	if !ok || len(content) != 0 {
+		t.Fatalf("expected message content to normalize to an empty array, got %s", encoded)
+	}
+	if source.Item.Content != nil {
+		t.Fatal("normalizing output_item.added mutated the source message content")
+	}
+	if source.Item.Status != nil {
+		t.Fatal("normalizing output_item.added mutated the source message status")
+	}
+}
+
+func BenchmarkBifrostResponsesDefaultsLocalResponsesDefaults(b *testing.B) {
+	itemType := ResponsesMessageTypeMessage
+	truncation := Ptr("")
+	cases := []struct {
+		name  string
+		event *BifrostResponsesStreamResponse
+	}{
+		{
+			name: "created_empty_truncation",
+			event: &BifrostResponsesStreamResponse{
+				Type:     ResponsesStreamResponseTypeCreated,
+				Response: &BifrostResponsesResponse{Truncation: truncation},
+			},
+		},
+		{
+			name: "output_item_added_message",
+			event: &BifrostResponsesStreamResponse{
+				Type: ResponsesStreamResponseTypeOutputItemAdded,
+				Item: &ResponsesMessage{ID: Ptr("msg_1"), Type: &itemType, Role: Ptr(ResponsesInputMessageRoleAssistant)},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = tc.event.WithDefaults()
+			}
+		})
+	}
+}
+
 func TestBifrostResponsesResponseWithDefaultsPreservesUltrafastServiceTier(t *testing.T) {
 	tier := BifrostServiceTierUltrafast
 	got := (&BifrostResponsesResponse{ServiceTier: &tier}).WithDefaults()

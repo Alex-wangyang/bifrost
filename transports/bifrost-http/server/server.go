@@ -3667,6 +3667,15 @@ func (s *BifrostHTTPServer) DialBootMCPClients(reconnect func(ctx context.Contex
 //   - GET /metrics: For Prometheus metrics
 func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	var err error
+	// This is an operator-only, process-lifetime opt-in. Request headers and
+	// config reloads cannot broaden which requests may migrate keys.
+	stickyQuotaFailover := false
+	if raw := os.Getenv("BIFROST_ENABLE_STICKY_KEY_QUOTA_FAILOVER"); raw != "" {
+		stickyQuotaFailover, err = strconv.ParseBool(raw)
+		if err != nil {
+			return fmt.Errorf("BIFROST_ENABLE_STICKY_KEY_QUOTA_FAILOVER must be a boolean")
+		}
+	}
 	ctx = context.WithValue(ctx, schemas.BifrostContextKeyRuntimeVersion, s.Version)
 	s.Ctx, s.cancel = schemas.NewBifrostContextWithCancel(ctx)
 	handlers.SetVersion(s.Version)
@@ -3810,19 +3819,20 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		perUserDiscoveryStore = s.Config.MCPPerUserDiscoveryStore
 	}
 	s.Client, err = bifrost.Init(ctx, schemas.BifrostConfig{
-		Account:            account,
-		InitialPoolSize:    s.Config.ClientConfig.InitialPoolSize,
-		DropExcessRequests: s.Config.ClientConfig.DropExcessRequests,
-		LLMPlugins:         s.Config.GetLoadedLLMPlugins(),
-		MCPPlugins:         s.Config.GetLoadedMCPPlugins(),
-		A2APlugins:         s.Config.GetLoadedA2APlugins(),
-		RelayPlugins:       s.Config.GetLoadedRelayPlugins(),
-		MCPConfig:          mcpConfig,
-		OAuth2Provider:     s.Config.OAuthProvider,
-		MCPHeadersProvider: s.Config.MCPHeadersProvider,
-		Logger:             logger,
-		KVStore:            s.Config.KVStore,
-		ModelCatalog:       s.Config.ModelCatalog,
+		Account:                      account,
+		InitialPoolSize:              s.Config.ClientConfig.InitialPoolSize,
+		DropExcessRequests:           s.Config.ClientConfig.DropExcessRequests,
+		LLMPlugins:                   s.Config.GetLoadedLLMPlugins(),
+		MCPPlugins:                   s.Config.GetLoadedMCPPlugins(),
+		A2APlugins:                   s.Config.GetLoadedA2APlugins(),
+		RelayPlugins:                 s.Config.GetLoadedRelayPlugins(),
+		MCPConfig:                    mcpConfig,
+		OAuth2Provider:               s.Config.OAuthProvider,
+		MCPHeadersProvider:           s.Config.MCPHeadersProvider,
+		Logger:                       logger,
+		KVStore:                      s.Config.KVStore,
+		ModelCatalog:                 s.Config.ModelCatalog,
+		EnableStickyKeyQuotaFailover: stickyQuotaFailover,
 
 		MCPSharedDiscoveryStore:  sharedDiscoveryStore,
 		MCPPerUserDiscoveryStore: perUserDiscoveryStore,
@@ -4180,6 +4190,12 @@ func (s *BifrostHTTPServer) CloseAgentGateway() {
 	})
 }
 
+func shutdownHTTPServer(server *fasthttp.Server, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return server.ShutdownWithContext(ctx)
+}
+
 // Start starts the HTTP server at the specified host and port
 // Also watches signals and errors
 func (s *BifrostHTTPServer) Start() error {
@@ -4221,24 +4237,30 @@ func (s *BifrostHTTPServer) Start() error {
 		if s.webrtcLiveHandler != nil {
 			s.webrtcLiveHandler.Close()
 		}
-		// Create shutdown context with timeout
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		// Perform graceful shutdown
-		if err := s.Server.Shutdown(); err != nil {
-			logger.Error("error during graceful shutdown: %v", err)
+		// Bound HTTP draining independently so internal cleanup gets its own budget.
+		if err := shutdownHTTPServer(s.Server, 30*time.Second); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				logger.Warn("HTTP server graceful shutdown timed out after 30 seconds: %v", err)
+			} else {
+				logger.Error("error during graceful HTTP server shutdown: %v", err)
+			}
 		} else {
-			logger.Info("server gracefully shutdown")
+			logger.Info("HTTP server gracefully shutdown")
 		}
 		// After the server: an in-flight /v1/mcp call finishes its /api hop first.
 		// Bounded by the shutdown timeout, so a stuck /api handler cannot hold it.
-		if err := s.bifrostMCPExec.Shutdown(shutdownCtx); err != nil {
+		executorCtx, executorCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := s.bifrostMCPExec.Shutdown(executorCtx); err != nil {
 			logger.Warn("error closing the Bifrost MCP executor: %v", err)
 		}
+		executorCancel()
 		// Cancelling main context
 		if s.cancel != nil {
 			s.cancel()
 		}
+		// Start a fresh cleanup budget only after HTTP draining has returned.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		// Wait for shutdown to complete or timeout
 		done := make(chan struct{})
 		go func() {

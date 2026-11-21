@@ -41,12 +41,15 @@ import (
 // =============================================================================
 
 type BifrostResponsesRequest struct {
-	Provider       ModelProvider        `json:"provider"`
-	Model          string               `json:"model"`
-	Input          []ResponsesMessage   `json:"input,omitempty"`
-	Params         *ResponsesParameters `json:"params,omitempty"`
-	Fallbacks      []Fallback           `json:"fallbacks,omitempty"`
-	RawRequestBody []byte               `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
+	// Internal egress marker. Set only on an attempt-private request copy for an
+	// explicitly configured custom OpenAI backend; never accepted from the wire.
+	PreserveStatelessReasoning bool                 `json:"-"`
+	Provider                   ModelProvider        `json:"provider"`
+	Model                      string               `json:"model"`
+	Input                      []ResponsesMessage   `json:"input,omitempty"`
+	Params                     *ResponsesParameters `json:"params,omitempty"`
+	Fallbacks                  []Fallback           `json:"fallbacks,omitempty"`
+	RawRequestBody             []byte               `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
 
 	// NamespaceToolAliases maps each flattened tool name back to the namespace and
 	// function the caller sent. Core dispatch sets it on the prepared copy when the
@@ -457,7 +460,11 @@ func (resp *BifrostResponsesResponse) WithDefaults() *BifrostResponsesResponse {
 	} else {
 		result.ServiceTier = new(BifrostServiceTierAuto)
 	}
-	result.Truncation = orDefault(resp.Truncation, "disabled")
+	if resp.Truncation == nil || *resp.Truncation == "" {
+		result.Truncation = Ptr("disabled")
+	} else {
+		result.Truncation = resp.Truncation
+	}
 	result.ParallelToolCalls = orDefault(resp.ParallelToolCalls, true)
 
 	// Token limits - defaults: 0 (unlimited)
@@ -4822,9 +4829,20 @@ func (resp *BifrostResponsesStreamResponse) WithDefaults() *BifrostResponsesStre
 	// Apply event-specific defaults
 	switch resp.Type {
 	case ResponsesStreamResponseTypeOutputItemAdded:
-		// Default item status to "in_progress"
-		if result.Item != nil && result.Item.Status == nil {
-			result.Item.Status = Ptr("in_progress")
+		if result.Item != nil {
+			itemCopy := *result.Item
+			result.Item = &itemCopy
+			// Default item status to "in_progress".
+			if result.Item.Status == nil {
+				result.Item.Status = Ptr("in_progress")
+			}
+			// OpenAI message output items carry content as an array, including
+			// when no content blocks have arrived yet.
+			if result.Item.Type != nil && *result.Item.Type == ResponsesMessageTypeMessage && result.Item.Content == nil {
+				result.Item.Content = &ResponsesMessageContent{
+					ContentBlocks: []ResponsesMessageContentBlock{},
+				}
+			}
 		}
 
 	case ResponsesStreamResponseTypeOutputTextDelta, ResponsesStreamResponseTypeOutputTextDone:

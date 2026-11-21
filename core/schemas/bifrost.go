@@ -27,25 +27,28 @@ type KeyPoolFilter func(ctx *BifrostContext, provider ModelProvider, model strin
 // It contains the necessary components for setting up the system including account details,
 // plugins, logging, and initial pool size.
 type BifrostConfig struct {
-	Account                  Account
-	LLMPlugins               []LLMPlugin
-	MCPPlugins               []MCPPlugin
-	A2APlugins               []A2APlugin
-	RelayPlugins             []RelayPlugin
-	OAuth2Provider           OAuth2Provider
-	MCPHeadersProvider       MCPHeadersProvider // Backend for MCPAuthTypePerUserHeaders credential storage; nil disables per-user-headers auth (resolver errors at use)
-	Logger                   Logger
-	Tracer                   Tracer          // Tracer for distributed tracing (nil = NoOpTracer)
-	InitialPoolSize          int             // Initial pool size for sync pools in Bifrost. Higher values will reduce memory allocations but will increase memory usage.
-	DropExcessRequests       bool            // If true, in cases where the queue is full, requests will not wait for the queue to be empty and will be dropped instead.
-	MCPConfig                *MCPConfig      // MCP (Model Context Protocol) configuration for tool integration
-	KeySelector              KeySelector     // Custom key selector function
-	KeyPoolFilter            KeyPoolFilter   // Optional hook to filter available keys before selection; nil = all keys eligible
-	KVStore                  KVStore         // shared KV store for clustering/session stickiness; nil = disabled
-	SessionAffinity          SessionAffinity // Decides which key a session stays on; nil = Bifrost's own default, which needs KVStore to bind anything
-	ModelCatalog             ModelInfoProvider
-	MCPSharedDiscoveryStore  MCPDiscoveryStore
-	MCPPerUserDiscoveryStore MCPDiscoveryStore
+	Account            Account
+	LLMPlugins         []LLMPlugin
+	MCPPlugins         []MCPPlugin
+	A2APlugins         []A2APlugin
+	RelayPlugins       []RelayPlugin
+	OAuth2Provider     OAuth2Provider
+	MCPHeadersProvider MCPHeadersProvider // Backend for MCPAuthTypePerUserHeaders credential storage; nil disables per-user-headers auth (resolver errors at use)
+	Logger             Logger
+	Tracer             Tracer          // Tracer for distributed tracing (nil = NoOpTracer)
+	InitialPoolSize    int             // Initial pool size for sync pools in Bifrost. Higher values will reduce memory allocations but will increase memory usage.
+	DropExcessRequests bool            // If true, in cases where the queue is full, requests will not wait for the queue to be empty and will be dropped instead.
+	MCPConfig          *MCPConfig      // MCP (Model Context Protocol) configuration for tool integration
+	KeySelector        KeySelector     // Custom key selector function
+	KeyPoolFilter      KeyPoolFilter   // Optional hook to filter available keys before selection; nil = all keys eligible
+	KVStore            KVStore         // shared KV store for clustering/session stickiness; nil = disabled
+	SessionAffinity    SessionAffinity // Decides which key a session stays on; nil = Bifrost's own default, which needs KVStore to bind anything
+	// EnableStickyKeyQuotaFailover opts trusted callers into process-local quota failover.
+	// Disabled by default, initialization-only, and requires conditional KV support.
+	EnableStickyKeyQuotaFailover bool
+	ModelCatalog                 ModelInfoProvider
+	MCPSharedDiscoveryStore      MCPDiscoveryStore
+	MCPPerUserDiscoveryStore     MCPDiscoveryStore
 
 	UsageEstimationTokenizers []string // Tokenizer families for cancelled-stream usage estimation; process-wide, see streamusage.Configure
 }

@@ -719,6 +719,60 @@ func TestResourcesAndPrompts_AllowListsNarrowWhatIsServed(t *testing.T) {
 	assert.Empty(t, completion.Completion.Values, "a hidden prompt completes to nothing")
 }
 
+// A legacy tools-only client must not inherit access to prompts, resources or templates after upgrade.
+func TestResourcesAndPrompts_LegacyToolsOnly(t *testing.T) {
+	counter := newWireCounter()
+	ts := httptest.NewServer(counter.wrap(server.NewStreamableHTTPServer(newResourcesPromptsUpstream())))
+	t.Cleanup(ts.Close)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	config := &schemas.MCPClientConfig{
+		ID: "legacy-tools-only", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
+		PromptsToExpose: schemas.WhiteList{}, ResourcesToExpose: schemas.WhiteList{},
+	}
+	require.NoError(t, m.AddClient(context.Background(), config))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	assert.Empty(t, m.GetAvailablePrompts(ctx))
+	assert.Empty(t, m.GetAvailableResources(ctx))
+	assert.Empty(t, m.GetAvailableResourceTemplates(ctx))
+	_, bErr := m.GetPrompt(ctx, "docs-review", map[string]string{"diff": "+1"})
+	assert.NotNil(t, bErr)
+	_, bErr = m.ReadResource(ctx, "file:///handbook.md")
+	assert.NotNil(t, bErr)
+	_, bErr = m.ReadResource(ctx, "repo://acme/widgets")
+	assert.NotNil(t, bErr)
+
+	completionCalls := counter.count("completion/complete")
+	completion, bErr := m.Complete(ctx, mcpgo.CompleteParams{
+		Ref:      mcpgo.PromptReference{Type: "ref/prompt", Name: "docs-review"},
+		Argument: mcpgo.CompleteArgument{Name: "diff", Value: "+"},
+	})
+	require.Nil(t, bErr)
+	require.NotNil(t, completion)
+	assert.Empty(t, completion.Completion.Values)
+	assert.Equal(t, completionCalls, counter.count("completion/complete"), "a hidden prompt never invokes upstream completion")
+	templateCompletion, bErr := m.Complete(ctx, mcpgo.CompleteParams{
+		Ref:      mcpgo.ResourceReference{Type: "ref/resource", URI: "repo://{owner}/{name}"},
+		Argument: mcpgo.CompleteArgument{Name: "owner", Value: "ac"},
+	})
+	require.Nil(t, bErr)
+	require.NotNil(t, templateCompletion)
+	assert.Empty(t, templateCompletion.Completion.Values)
+	assert.Equal(t, completionCalls, counter.count("completion/complete"), "a hidden resource template never invokes upstream completion")
+
+	message, bErr := m.ExecuteChatTool(ctx, &schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("docs-echo"), Arguments: `{"message":"tools remain available"}`},
+	})
+	require.Nil(t, bErr)
+	require.NotNil(t, message)
+	require.NotNil(t, message.Content.ContentStr)
+	assert.Equal(t, "tools remain available", *message.Content.ContentStr)
+	assert.Equal(t, 1, counter.count("tools/call"), "the ordinary allowed tool still executes upstream")
+}
+
 // A prompt or resource call on a session the upstream abandoned reconnects and is retried, as a tool call is.
 func TestResourcesAndPrompts_DeadSessionIsRecovered(t *testing.T) {
 	streamable := server.NewStreamableHTTPServer(newResourcesPromptsUpstream(), server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20251125))

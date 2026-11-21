@@ -925,6 +925,12 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		} else if message.ResponsesReasoning != nil {
 			usesContentBlocks := caps.SupportsReasoningContentBlocks(defaultSupportsReasoningContentBlocks(baseProvider, capModel))
 			isReasoning := caps.SupportsReasoning(IsOpenAIReasoningModel(capModel))
+			if bifrostReq.PreserveStatelessReasoning {
+				// The configured stateless compatibility rule retains ciphertext and
+				// summary even when this custom model has no catalog capability row.
+				usesContentBlocks = false
+				isReasoning = true
+			}
 
 			// Models that read reasoning from summary[] have nothing to gain from a
 			// reasoning-only message carrying content blocks alone, so skip it.

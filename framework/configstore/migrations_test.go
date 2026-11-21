@@ -5471,22 +5471,150 @@ func TestMigrationAddMCPClientDiscoveredResourcesPromptsColumnsBoundsLockWait(t 
 	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
 }
 
-// TestMigrationAddMCPClientExposeListsColumns adds both allow-list columns, leaving existing rows
-// empty (expose all), and is a no-op on a re-run.
+// TestMigrationAddMCPClientExposeListsColumns narrows legacy rows to tools-only while preserving
+// explicit allow-lists and metadata, whether the columns are absent, present or partial.
 func TestMigrationAddMCPClientExposeListsColumns(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		columns string
+		seed    string
+		expect  map[string][2]string
+	}{
+		{
+			name:    "absent columns",
+			columns: "",
+			seed:    `INSERT INTO config_mcp_clients (client_id, config_hash, created_at, updated_at) VALUES ('legacy', 'hash-legacy', 'created-legacy', 'updated-legacy')`,
+			expect:  map[string][2]string{"legacy": {"[]", "[]"}},
+		},
+		{
+			name:    "existing columns",
+			columns: ", prompts_to_expose_json TEXT, resources_to_expose_json TEXT",
+			seed: `INSERT INTO config_mcp_clients (client_id, config_hash, created_at, updated_at, prompts_to_expose_json, resources_to_expose_json) VALUES
+				('nulls', 'hash-nulls', 'created-nulls', 'updated-nulls', NULL, NULL),
+				('empty', 'hash-empty', 'created-empty', 'updated-empty', '', ''),
+				('empty-array', 'hash-empty-array', 'created-empty-array', 'updated-empty-array', '[]', '[]'),
+				('named', 'hash-named', 'created-named', 'updated-named', '["review"]', '["file:///handbook.md"]'),
+				('wildcard', 'hash-wildcard', 'created-wildcard', 'updated-wildcard', '["*"]', '["*"]')`,
+			expect: map[string][2]string{
+				"nulls":       {"[]", "[]"},
+				"empty":       {"[]", "[]"},
+				"empty-array": {"[]", "[]"},
+				"named":       {`["review"]`, `["file:///handbook.md"]`},
+				"wildcard":    {`["*"]`, `["*"]`},
+			},
+		},
+		{
+			name:    "partial columns",
+			columns: ", prompts_to_expose_json TEXT",
+			seed: `INSERT INTO config_mcp_clients (client_id, config_hash, created_at, updated_at, prompts_to_expose_json) VALUES
+				('partial-null', 'hash-partial-null', 'created-partial-null', 'updated-partial-null', NULL),
+				('partial-named', 'hash-partial-named', 'created-partial-named', 'updated-partial-named', '["review"]')`,
+			expect: map[string][2]string{
+				"partial-null":  {"[]", "[]"},
+				"partial-named": {`["review"]`, "[]"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+			require.NoError(t, err)
+			require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id VARCHAR(255) NOT NULL UNIQUE, config_hash TEXT, created_at TEXT, updated_at TEXT"+tc.columns+")").Error)
+			require.NoError(t, db.Exec(tc.seed).Error)
+
+			require.NoError(t, migrationAddMCPClientExposeListsColumns(context.Background(), db, testMigrationLogger))
+			for _, column := range []string{"prompts_to_expose_json", "resources_to_expose_json"} {
+				require.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, column), column)
+			}
+			for clientID, expected := range tc.expect {
+				var got struct {
+					Prompts   *string `gorm:"column:prompts_to_expose_json"`
+					Resources *string `gorm:"column:resources_to_expose_json"`
+					Hash      string  `gorm:"column:config_hash"`
+					CreatedAt string  `gorm:"column:created_at"`
+					UpdatedAt string  `gorm:"column:updated_at"`
+				}
+				require.NoError(t, db.Table("config_mcp_clients").Where("client_id = ?", clientID).Take(&got).Error)
+				var prompts, resources string
+				if got.Prompts != nil {
+					prompts = *got.Prompts
+				}
+				if got.Resources != nil {
+					resources = *got.Resources
+				}
+				assert.Equal(t, expected[0], prompts, clientID+" prompts")
+				assert.Equal(t, expected[1], resources, clientID+" resources")
+				assert.Equal(t, "hash-"+clientID, got.Hash, clientID+" config hash")
+				assert.Equal(t, "created-"+clientID, got.CreatedAt, clientID+" created_at")
+				assert.Equal(t, "updated-"+clientID, got.UpdatedAt, clientID+" updated_at")
+			}
+
+			if tc.name == "existing columns" {
+				// A ledger no-op must preserve even a deliberate post-upgrade NULL/empty state.
+				require.NoError(t, db.Exec(`UPDATE config_mcp_clients SET prompts_to_expose_json = NULL, resources_to_expose_json = '' WHERE client_id = 'named'`).Error)
+			}
+			var namedBeforeRerun struct {
+				Prompts   *string `gorm:"column:prompts_to_expose_json"`
+				Resources *string `gorm:"column:resources_to_expose_json"`
+				Hash      string  `gorm:"column:config_hash"`
+				CreatedAt string  `gorm:"column:created_at"`
+				UpdatedAt string  `gorm:"column:updated_at"`
+			}
+			if tc.name == "existing columns" {
+				require.NoError(t, db.Table("config_mcp_clients").Where("client_id = ?", "named").Take(&namedBeforeRerun).Error)
+				require.Nil(t, namedBeforeRerun.Prompts)
+				require.NotNil(t, namedBeforeRerun.Resources)
+				assert.Empty(t, *namedBeforeRerun.Resources)
+			}
+			require.NoError(t, migrationAddMCPClientExposeListsColumns(context.Background(), db, testMigrationLogger))
+			for clientID, expected := range tc.expect {
+				var got struct {
+					Prompts   *string `gorm:"column:prompts_to_expose_json"`
+					Resources *string `gorm:"column:resources_to_expose_json"`
+					Hash      string  `gorm:"column:config_hash"`
+					CreatedAt string  `gorm:"column:created_at"`
+					UpdatedAt string  `gorm:"column:updated_at"`
+				}
+				require.NoError(t, db.Table("config_mcp_clients").Where("client_id = ?", clientID).Take(&got).Error)
+				if clientID == "named" && tc.name == "existing columns" {
+					assert.Nil(t, got.Prompts, "the migration ledger skips the callback")
+					assert.NotNil(t, got.Resources, "the migration ledger skips the callback")
+					assert.Empty(t, *got.Resources, "the migration ledger skips the callback")
+					assert.Equal(t, namedBeforeRerun.Hash, got.Hash, "config hash survives ledger rerun")
+					assert.Equal(t, namedBeforeRerun.CreatedAt, got.CreatedAt, "created_at survives ledger rerun")
+					assert.Equal(t, namedBeforeRerun.UpdatedAt, got.UpdatedAt, "updated_at survives ledger rerun")
+					continue
+				}
+				require.NotNil(t, got.Prompts)
+				require.NotNil(t, got.Resources)
+				assert.Equal(t, expected[0], *got.Prompts, clientID+" prompts after rerun")
+				assert.Equal(t, expected[1], *got.Resources, clientID+" resources after rerun")
+			}
+		})
+	}
+}
+
+func TestMigrationAddMCPClientExposeListsColumns_NewRowDefaultsRemainNative(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
-	require.NoError(t, db.Exec("INSERT INTO config_mcp_clients (client_id) VALUES ('existing')").Error)
-	for range 2 {
-		require.NoError(t, migrationAddMCPClientExposeListsColumns(context.Background(), db, testMigrationLogger))
-	}
-	for _, column := range []string{"prompts_to_expose_json", "resources_to_expose_json"} {
-		require.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, column))
-		var value *string
-		require.NoError(t, db.Table("config_mcp_clients").Select(column).Where("client_id = 'existing'").Scan(&value).Error)
-		assert.True(t, value == nil || *value == "", "an existing client keeps exposing everything")
-	}
+	require.NoError(t, db.AutoMigrate(&tables.TableMCPClient{}))
+	require.NoError(t, migrationAddMCPClientExposeListsColumns(context.Background(), db, testMigrationLogger))
+
+	client := &tables.TableMCPClient{ClientID: "new", Name: "new", ConnectionType: "http"}
+	require.NoError(t, db.Create(client).Error)
+	var stored tables.TableMCPClient
+	require.NoError(t, db.First(&stored, "client_id = ?", "new").Error)
+	assert.Empty(t, stored.PromptsToExposeJSON)
+	assert.Empty(t, stored.ResourcesToExposeJSON)
+	assert.Nil(t, stored.PromptsToExpose)
+	assert.Nil(t, stored.ResourcesToExpose)
+
+	// A ledger no-op also leaves native defaults on clients created after the migration untouched.
+	require.NoError(t, migrationAddMCPClientExposeListsColumns(context.Background(), db, testMigrationLogger))
+	require.NoError(t, db.First(&stored, "client_id = ?", "new").Error)
+	assert.Empty(t, stored.PromptsToExposeJSON)
+	assert.Empty(t, stored.ResourcesToExposeJSON)
+	assert.Nil(t, stored.PromptsToExpose)
+	assert.Nil(t, stored.ResourcesToExpose)
 }
 
 // TestMigrationAddMCPClientExposeListsColumnsBoundsLockWait pins that on postgres the migration gives up

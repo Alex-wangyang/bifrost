@@ -669,9 +669,9 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Build a prospective config with the requested CustomProviderConfig (including nil)
+	// Validate the complete prospective nested-block state before storage or cache writes.
 	prospective := config
-	prospective.CustomProviderConfig = payload.CustomProviderConfig
+	applyProviderConfigUpdates(&prospective, &payload.providerUpdatePayload, bodyFields)
 	if err := lib.ValidateCustomProviderUpdate(prospective, *oldConfigRaw, provider); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid custom provider config: %v", err))
 		return

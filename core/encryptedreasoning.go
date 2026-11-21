@@ -249,6 +249,17 @@ func isEncryptedReasoningRejection(err *schemas.BifrostError) bool {
 		containsAnyMarker(message, unsupportedFieldMarkers)
 }
 
+// isReasoningItemIDRejection reports an explicit upstream refusal because a
+// replayed Responses reasoning item's server-side ID cannot be resolved.
+func isReasoningItemIDRejection(err *schemas.BifrostError) bool {
+	if err == nil || err.Error == nil || err.StatusCode == nil || *err.StatusCode != 400 {
+		return false
+	}
+	message := strings.ToLower(err.Error.Message)
+	return strings.Contains(message, "referenced reasoning item") &&
+		(strings.Contains(message, "not found") || strings.Contains(message, "expired"))
+}
+
 // encryptedReasoningCarriers returns the input array and raw body of the request
 // shape that replays reasoning items, or nils when this request carries none.
 //
@@ -275,6 +286,73 @@ func encryptedReasoningCarriers(req *schemas.BifrostRequest) (input *[]schemas.R
 	default:
 		return nil, nil
 	}
+}
+
+// stripResponsesReasoningItemIDs removes only server-side handles from typed
+// Responses reasoning items or raw Responses input. Encrypted content,
+// summaries, arbitrary item fields, and IDs on all other items are preserved.
+func stripResponsesReasoningItemIDs(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	inputRef, rawBodyRef := encryptedReasoningCarriers(req)
+	if inputRef == nil {
+		return false
+	}
+	if ctx != nil {
+		if large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); large {
+			return false
+		}
+		if raw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); raw {
+			return stripRawResponsesReasoningItemIDs(rawBodyRef)
+		}
+	}
+
+	input := *inputRef
+	rewritten := make([]schemas.ResponsesMessage, len(input))
+	copy(rewritten, input)
+	changed := false
+	for i := range rewritten {
+		if rewritten[i].ID == nil || rewritten[i].Type == nil || *rewritten[i].Type != schemas.ResponsesMessageTypeReasoning || rewritten[i].ResponsesReasoning == nil {
+			continue
+		}
+		rewritten[i].ID = nil
+		changed = true
+	}
+	if !changed {
+		return false
+	}
+	*inputRef = rewritten
+	return true
+}
+
+func stripRawResponsesReasoningItemIDs(rawBody *[]byte) bool {
+	if rawBody == nil || len(*rawBody) == 0 {
+		return false
+	}
+	input := gjson.GetBytes(*rawBody, "input")
+	if !input.IsArray() {
+		return false
+	}
+
+	items := make([]string, 0, len(input.Array()))
+	changed := false
+	for _, item := range input.Array() {
+		rewritten := item.Raw
+		if gjson.Get(rewritten, "type").String() == string(schemas.ResponsesMessageTypeReasoning) && gjson.Get(rewritten, "id").Exists() {
+			if withoutID, err := sjson.Delete(rewritten, "id"); err == nil {
+				rewritten = withoutID
+				changed = true
+			}
+		}
+		items = append(items, rewritten)
+	}
+	if !changed {
+		return false
+	}
+	updated, err := sjson.SetRawBytes(*rawBody, "input", []byte("["+strings.Join(items, ",")+"]"))
+	if err != nil {
+		return false
+	}
+	*rawBody = updated
+	return true
 }
 
 // stripUnverifiableReasoning removes the parts of a replayed reasoning turn that only

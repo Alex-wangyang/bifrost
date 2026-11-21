@@ -8359,11 +8359,23 @@
     },
     "openai_config": {
       "type": "object",
-      "description": "OpenAI Responses API settings, honoured by the openai and fireworks providers",
+      "description": "OpenAI Responses API settings. disable_store is honoured by openai and fireworks; omit_replay_reasoning_ids_for_models is only for native opencode-go.",
       "properties": {
         "disable_store": {
           "type": "boolean",
           "description": "Force store=false on outgoing Responses API requests (openai and fireworks)."
+        },
+        "omit_replay_reasoning_ids_for_models": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[^\\s*?]+$"
+          },
+          "description": "Default-off exact resolved model names for native opencode-go stateless encrypted reasoning replay. Model names are bounded to 256 UTF-8 bytes by backend validation."
         }
       },
       "additionalProperties": false
@@ -15201,6 +15213,13 @@
       "type": "object",
       "description": "Custom provider configuration for extending or customizing provider behavior",
       "properties": {
+        "omit_replay_reasoning_ids_for_models": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^([^\\s*?\\r\\n\\t]|[^\\s*?\\r\\n\\t][^*?\\r\\n\\t]*[^\\s*?\\r\\n\\t])$" },
+          "description": "Exact model names must be at most 256 UTF-8 bytes (also enforced by the backend). Default-off exact resolved model allowlist for custom OpenAI Responses providers that require stateless encrypted reasoning replay without reasoning IDs. Raw passthrough and stored or server-managed state retain normal handling."
+        },
         "is_key_less": {
           "type": "boolean",
           "description": "Whether the custom provider requires a key"

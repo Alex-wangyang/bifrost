@@ -40,6 +40,7 @@ export function ApiStructureFormFragment({ provider }: Props) {
 			is_key_less: provider.custom_provider_config?.is_key_less ?? false,
 			does_not_send_done_marker: provider.custom_provider_config?.does_not_send_done_marker ?? false,
 			wait_for_usage: provider.custom_provider_config?.wait_for_usage ?? false,
+			omit_replay_reasoning_ids_for_models: provider.custom_provider_config?.omit_replay_reasoning_ids_for_models,
 			allowed_requests: {
 				text_completion: provider.custom_provider_config?.allowed_requests?.text_completion ?? true,
 				text_completion_stream: provider.custom_provider_config?.allowed_requests?.text_completion_stream ?? true,
@@ -88,6 +89,7 @@ export function ApiStructureFormFragment({ provider }: Props) {
 					wait_for_usage: data.wait_for_usage ?? false,
 					allowed_requests: data.allowed_requests,
 					request_path_overrides: cleanPathOverrides(data.request_path_overrides),
+					omit_replay_reasoning_ids_for_models: data.omit_replay_reasoning_ids_for_models,
 				},
 			}),
 		)

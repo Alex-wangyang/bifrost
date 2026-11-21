@@ -10878,6 +10878,9 @@ func (c *Config) GetVectorStoreConfigRedacted(ctx context.Context) (*vectorstore
 
 // ValidateCustomProvider validates the custom provider configuration
 func ValidateCustomProvider(config configstore.ProviderConfig, provider schemas.ModelProvider) error {
+	if err := validateOpenCodeReplayConfig(config, provider); err != nil {
+		return err
+	}
 	if config.CustomProviderConfig == nil {
 		return nil
 	}
@@ -10887,6 +10890,9 @@ func ValidateCustomProvider(config configstore.ProviderConfig, provider schemas.
 	}
 
 	cpc := config.CustomProviderConfig
+	if err := cpc.ValidateReplayCompatibility(); err != nil {
+		return err
+	}
 
 	// Validate base provider type
 	if cpc.BaseProviderType == "" {
@@ -10903,6 +10909,17 @@ func ValidateCustomProvider(config configstore.ProviderConfig, provider schemas.
 		return fmt.Errorf("custom provider validation failed: Bedrock providers cannot be keyless (is_key_less=true)")
 	}
 
+	return nil
+}
+
+func validateOpenCodeReplayConfig(config configstore.ProviderConfig, provider schemas.ModelProvider) error {
+	if err := config.OpenAIConfig.ValidateReplayCompatibility(provider); err != nil {
+		return err
+	}
+	if provider == schemas.OpencodeGo && config.OpenAIConfig != nil &&
+		len(config.OpenAIConfig.OmitReplayReasoningIDsForModels) > 0 && config.CustomProviderConfig != nil {
+		return fmt.Errorf("omit_replay_reasoning_ids_for_models cannot be combined with custom_provider_config for opencode-go")
+	}
 	return nil
 }
 
@@ -11105,6 +11122,12 @@ func unresolvedInjectedTools(providers map[schemas.ModelProvider]configstore.Pro
 
 // ValidateCustomProviderUpdate validates that immutable fields in CustomProviderConfig are not changed during updates
 func ValidateCustomProviderUpdate(newConfig, existingConfig configstore.ProviderConfig, provider schemas.ModelProvider) error {
+	// Validate the native replay allowlist before any custom-provider early return.
+	// The OpenAI config block can be updated independently of CustomProviderConfig.
+	if err := validateOpenCodeReplayConfig(newConfig, provider); err != nil {
+		return err
+	}
+
 	// If neither config has CustomProviderConfig, no validation needed
 	if newConfig.CustomProviderConfig == nil && existingConfig.CustomProviderConfig == nil {
 		return nil

@@ -167,6 +167,7 @@ type Bifrost struct {
 	keyPoolFilter              schemas.KeyPoolFilter                 // optional hook to veto keys before selection (nil = all eligible)
 	kvStore                    schemas.KVStore                       // optional KV store for session stickiness (nil = disabled)
 	sessionAffinity            schemas.SessionAffinity               // decides which key a session stays on; never nil after Init
+	stickyQuotaFailover        bool                                  // trusted opt-in for process-local sticky chat quota migration
 }
 
 // ProviderQueue wraps a provider's request channel with lifecycle management
@@ -309,20 +310,21 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 
 	bifrostCtx, cancel := schemas.NewBifrostContextWithCancel(ctx)
 	bifrost := &Bifrost{
-		ctx:           bifrostCtx,
-		cancel:        cancel,
-		account:       config.Account,
-		llmPlugins:    atomic.Pointer[[]schemas.LLMPlugin]{},
-		mcpPlugins:    atomic.Pointer[[]schemas.MCPPlugin]{},
-		a2aPlugins:    atomic.Pointer[[]schemas.A2APlugin]{},
-		requestQueues: sync.Map{},
-		waitGroups:    sync.Map{},
-		keySelector:   config.KeySelector,
-		keyPoolFilter: config.KeyPoolFilter,
-		mcpCredStore:  credstore.NewCredStore(config.OAuth2Provider, config.MCPHeadersProvider, config.Logger),
-		logger:        config.Logger,
-		kvStore:       config.KVStore,
-		modelCatalog:  config.ModelCatalog,
+		ctx:                 bifrostCtx,
+		cancel:              cancel,
+		account:             config.Account,
+		llmPlugins:          atomic.Pointer[[]schemas.LLMPlugin]{},
+		mcpPlugins:          atomic.Pointer[[]schemas.MCPPlugin]{},
+		a2aPlugins:          atomic.Pointer[[]schemas.A2APlugin]{},
+		requestQueues:       sync.Map{},
+		waitGroups:          sync.Map{},
+		keySelector:         config.KeySelector,
+		keyPoolFilter:       config.KeyPoolFilter,
+		mcpCredStore:        credstore.NewCredStore(config.OAuth2Provider, config.MCPHeadersProvider, config.Logger),
+		logger:              config.Logger,
+		kvStore:             config.KVStore,
+		modelCatalog:        config.ModelCatalog,
+		stickyQuotaFailover: config.EnableStickyKeyQuotaFailover && config.SessionAffinity == nil,
 
 		mcpSharedDiscoveryStore:  config.MCPSharedDiscoveryStore,
 		mcpPerUserDiscoveryStore: config.MCPPerUserDiscoveryStore,
@@ -5230,9 +5232,19 @@ func (bifrost *Bifrost) UpdateMCPMaxProtocolVersion(version string) error {
 func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) (schemas.Provider, error) {
 	// Determine which provider type to create
 	targetProviderKey := providerKey
+	if err := config.OpenAIConfig.ValidateReplayCompatibility(providerKey); err != nil {
+		return nil, err
+	}
+	if providerKey == schemas.OpencodeGo && config.OpenAIConfig != nil &&
+		len(config.OpenAIConfig.OmitReplayReasoningIDsForModels) > 0 && config.CustomProviderConfig != nil {
+		return nil, fmt.Errorf("omit_replay_reasoning_ids_for_models cannot be combined with custom_provider_config for opencode-go")
+	}
 
 	if config.CustomProviderConfig != nil {
 		// Validate custom provider config
+		if err := config.CustomProviderConfig.ValidateReplayCompatibility(); err != nil {
+			return nil, err
+		}
 		if config.CustomProviderConfig.BaseProviderType == "" {
 			return nil, fmt.Errorf("custom provider config missing base provider type")
 		}
@@ -7328,9 +7340,11 @@ func executeRequestWithRetries[T any](
 	model string,
 	req *schemas.BifrostRequest,
 	logger schemas.Logger,
+	retryObservers ...stickyRetryObserver,
 ) (result T, bifrostError *schemas.BifrostError) {
 	var attempts int
 	isStreamRequest := IsStreamRequestType(requestType)
+	stickyObserverActive := len(retryObservers) > 0 && retryObservers[0] != nil
 
 	// Emit the terminal routing-engine entry on every return path — including
 	// early returns from key-selection failures and tracer-missing — so the
@@ -7398,6 +7412,8 @@ func executeRequestWithRetries[T any](
 	// True once encrypted_content has been stripped from the request, so the fail-soft
 	// fires at most once per request and an upstream that keeps rejecting cannot loop.
 	strippedEncryptedContent := false
+	// True once rejected Responses reasoning item IDs have been stripped.
+	strippedReasoningItemIDs := false
 	// True iff the previous attempt failed on rejected encrypted reasoning and we stripped
 	// it. Used to skip backoff: the payload changed, so there is nothing to wait out.
 	lastWasEncryptedContentStrip := false
@@ -7407,6 +7423,8 @@ func executeRequestWithRetries[T any](
 	// and the next one goes out with the synthetic tool; the payload changes, so there is nothing
 	// to wait out.
 	lastWasStructuredOutputForceTool := false
+	// True iff the previous attempt removed server-side reasoning item IDs.
+	lastWasReasoningItemIDStrip := false
 
 	for attempts = 0; attempts <= config.NetworkConfig.MaxRetries+extraAttempts; attempts++ {
 		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts)
@@ -7415,6 +7433,21 @@ func executeRequestWithRetries[T any](
 		// doesn't carry over records from a previous request.
 		if keyProvider != nil && attempts == 0 {
 			ctx.SetValue(schemas.BifrostContextKeyAttemptTrail, []schemas.KeyAttemptRecord{})
+		}
+
+		// Sticky CAS commits during key selection. Finish ordinary backoff before
+		// selecting a retry key so cancellation cannot persist a winner for an
+		// attempt that never reached dispatch. Permanent-key walks and replay
+		// repair keep their existing no-backoff behavior.
+		backoffCompleted := false
+		if attempts > 0 && stickyObserverActive &&
+			!lastWasPermanentKeyFailure && !lastWasEncryptedContentStrip && !lastWasReasoningItemIDStrip && !lastWasStructuredOutputForceTool {
+			if waitRetryBackoff(ctx, calculateBackoff(attempts-1, config)) {
+				ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
+				bifrostError = newBifrostCtxDoneError(ctx, "during retry backoff")
+				break
+			}
+			backoffCompleted = true
 		}
 
 		// Select / rotate key: always on attempt 0, and again when the previous failure was
@@ -7602,7 +7635,7 @@ func executeRequestWithRetries[T any](
 			// credential swap or a stripped replay.
 			ctxEnded := false
 			stage := "before retry dispatch"
-			if !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip || lastWasStructuredOutputForceTool) {
+			if !backoffCompleted && !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip || lastWasStructuredOutputForceTool || lastWasReasoningItemIDStrip) {
 				backoff := calculateBackoff(attempts-1, config)
 				logger.Debug("sleeping for %s before retry", backoff)
 				ctxEnded = waitRetryBackoff(ctx, backoff)
@@ -7868,6 +7901,13 @@ func executeRequestWithRetries[T any](
 		if bifrostError == nil ||
 			bifrostError.IsBifrostError ||
 			(bifrostError.Error != nil && bifrostError.Error.Type != nil && *bifrostError.Error.Type == schemas.RequestCancelled) {
+			if bifrostError == nil {
+				for _, observer := range retryObservers {
+					if observer != nil {
+						observer.observeSuccess(currentKey.ID)
+					}
+				}
+			}
 			// A timeout or a cancellation ends the attempt here, before the classification
 			// below would stamp its record, so it is labelled now. Keyless providers keep no
 			// trail of their own, and the last record may be another provider's.
@@ -7890,12 +7930,14 @@ func executeRequestWithRetries[T any](
 		// rest of the request, without backoff.
 		class := ClassifyFailure(bifrostError)
 		isPerKeyFailure := class.IsPerKey()
+		stickyQuotaFailure := stickyObserverActive && isStickyQuotaRetry(bifrostError)
 		// Without a key provider there is nothing to rotate to, so the failure earns only
 		// the same-key retry it has always earned.
 		shouldRetry := class == schemas.FailureClassTransient || isPerKeyFailure
 		if keyProvider == nil {
 			shouldRetry = retriesWithoutRotation(bifrostError, class)
 		}
+		quotaRetryEligible := stickyObserverActive && attempts < config.NetworkConfig.MaxRetries+extraAttempts && isStickyQuotaRetry(bifrostError)
 
 		errMessage := bifrostError.GetErrorString()
 		if shouldRetry {
@@ -7945,10 +7987,22 @@ func executeRequestWithRetries[T any](
 		// returns false when there is nothing to strip, so the extra attempt is spent
 		// only on requests that carry a token. Runs once per request.
 		lastWasEncryptedContentStrip = false
+		lastWasReasoningItemIDStrip = false
+		if !shouldRetry && !strippedReasoningItemIDs && isReasoningItemIDRejection(bifrostError) &&
+			stripResponsesReasoningItemIDs(ctx, req) {
+			strippedReasoningItemIDs = true
+			lastWasReasoningItemIDStrip = true
+			quotaRetryEligible = false
+			extraAttempts++
+			shouldRetry = true
+			logger.Warn("upstream rejected non-replayable reasoning item IDs for %s/%s; retrying once without them", providerKey, model)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped non-replayable reasoning item IDs from the request to %s/%s and retrying once", providerKey, model))
+		}
 		if !shouldRetry && !strippedEncryptedContent && shouldStripReasoningAfterClientError(bifrostError) &&
 			stripUnverifiableReasoning(ctx, req) {
 			strippedEncryptedContent = true
 			lastWasEncryptedContentStrip = true
+			quotaRetryEligible = false
 			extraAttempts++
 			shouldRetry = true
 			if isEncryptedReasoningRejection(bifrostError) {
@@ -7976,6 +8030,11 @@ func executeRequestWithRetries[T any](
 		if !shouldRetry {
 			break
 		}
+		for _, observer := range retryObservers {
+			if observer != nil {
+				observer.observeRetry(bifrostError, quotaRetryEligible)
+			}
+		}
 
 		// Track key state so the next keyProvider call excludes this key. A permanent
 		// per-key failure goes into deadKeyIDs, which is never reset within this request:
@@ -7984,7 +8043,10 @@ func executeRequestWithRetries[T any](
 		// key may have free quota by the time we come back to it.
 		isPermanentKeyFailure := false
 		if isPerKeyFailure && keyProvider != nil {
-			isPermanentKeyFailure = class.IsPermanentPerKey()
+			// A sticky quota move is an ordinary configured-budget retry even
+			// when the provider classifies an exhausted balance as permanent.
+			// Credential/model/region failures retain the native unbudgeted walk.
+			isPermanentKeyFailure = class.IsPermanentPerKey() && !stickyQuotaFailure
 			if isPermanentKeyFailure {
 				if deadKeyIDs == nil {
 					deadKeyIDs = make(map[string]bool)
@@ -8328,6 +8390,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// It is nil when no key is required (e.g. providerRequiresKey=false) or for multi-key
 		// batch/file/container operations that manage their own key lists.
 		var keyProvider func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error)
+		var retryObserver stickyRetryObserver
 
 		if providerRequiresKey(config.CustomProviderConfig) {
 			// ListModels needs all enabled/supported keys so providers can aggregate
@@ -8415,62 +8478,99 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					// governance/alias resolution) is worker-side work; the per-attempt pick
 					// is the separate "key.selection" span.
 					keyPoolSpan := bifrost.startCoreSpan(req.Context, "key-pool")
-					supportedKeys, canRotate, keyPoolErr := bifrost.selectKeyFromProviderForModelWithPool(req.Context, req.RequestType, provider.GetProviderKey(), model, baseProvider)
-					bifrost.endCoreSpan(keyPoolSpan)
-					if keyPoolErr != nil {
-						bifrost.logger.Debug("error building key pool for model %s: %v", model, keyPoolErr)
-						bifrost.sendWorkerError(req, schemas.BifrostError{
-							IsBifrostError: false,
-							Type:           schemas.Ptr(schemas.NoKeySupportsModel),
-							StatusCode:     schemas.Ptr(400),
-							Error: &schemas.ErrorField{
-								Message: keyPoolErr.Error(),
-								Error:   keyPoolErr,
-								Type:    schemas.Ptr(schemas.NoKeySupportsModel),
-							},
-							ExtraFields: schemas.BifrostErrorExtraFields{
-								Provider:               provider.GetProviderKey(),
-								RequestType:            req.RequestType,
-								OriginalModelRequested: model,
-								ResolvedModelUsed:      model,
-								ErrorType:              schemas.ErrorTypeCallerModelNotAvailable,
-							},
-						})
-						continue
+					var stickyPlan *stickyKeyPlan
+					stickyHandled := false
+					if bifrost.shouldBuildStickyQuotaPlan(req.Context, req.RequestType, req.BifrostRequest.ChatRequest) {
+						var stickyErr error
+						stickyPlan, stickyHandled, stickyErr = bifrost.buildStickyKeyPlan(req.Context, req.RequestType, provider.GetProviderKey(), model, baseProvider)
+						if stickyErr != nil {
+							stickyHandled = false
+						}
 					}
-
-					if len(supportedKeys) == 0 {
-						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
-					} else if !canRotate {
-						// Fixed key (explicit ID/name, session stickiness): always
-						// return the same key — *unless* it has been marked permanently
-						// dead this request. A pin has nothing behind it, so surface
-						// errAllKeysDead and the caller emits 502
-						// upstream_credentials_exhausted instead of burning the remaining
-						// retries on the same bad credential. A session's pool carries the
-						// rest of the eligible keys behind its key, so the request moves to
-						// the same pick a rotating pool makes among them (pickFromRotatingPool),
-						// as one without a session would. The session then binds to the key
-						// that served.
-						fixedKey := supportedKeys[0]
-						rest := supportedKeys[1:]
-						provKey := provider.GetProviderKey()
-						mdl := model
-						keyProvider = func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error) {
-							if !deadKeyIDs[fixedKey.ID] {
-								return fixedKey, nil
-							}
-							return bifrost.pickFromRotatingPool(req.Context, rest, provKey, mdl, usedKeyIDs, deadKeyIDs)
-						}
+					if stickyHandled {
+						bifrost.endCoreSpan(keyPoolSpan)
+						keyProvider = stickyPlan.keyProvider()
+						retryObserver = stickyPlan
 					} else {
-						// Rotating pool: weighted selection with per-cycle exclusion.
-						// Captures supportedKeys, bifrost.keySelector, provider/model by value.
-						pool := supportedKeys
-						provKey := provider.GetProviderKey()
-						mdl := model
-						keyProvider = func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error) {
-							return bifrost.pickFromRotatingPool(req.Context, pool, provKey, mdl, usedKeyIDs, deadKeyIDs)
+						supportedKeys, canRotate, keyPoolErr := bifrost.selectKeyFromProviderForModelWithPool(req.Context, req.RequestType, provider.GetProviderKey(), model, baseProvider)
+						bifrost.endCoreSpan(keyPoolSpan)
+						if keyPoolErr != nil {
+							bifrost.logger.Debug("error building key pool for model %s: %v", model, keyPoolErr)
+							bifrost.sendWorkerError(req, schemas.BifrostError{
+								IsBifrostError: false,
+								Type:           schemas.Ptr(schemas.NoKeySupportsModel),
+								StatusCode:     schemas.Ptr(400),
+								Error: &schemas.ErrorField{
+									Message: keyPoolErr.Error(),
+									Error:   keyPoolErr,
+									Type:    schemas.Ptr(schemas.NoKeySupportsModel),
+								},
+								ExtraFields: schemas.BifrostErrorExtraFields{
+									Provider:               provider.GetProviderKey(),
+									RequestType:            req.RequestType,
+									OriginalModelRequested: model,
+									ResolvedModelUsed:      model,
+									ErrorType:              schemas.ErrorTypeCallerModelNotAvailable,
+								},
+							})
+							continue
 						}
+
+						if len(supportedKeys) == 0 {
+							// SkipKeySelection path — keyProvider stays nil, zero Key is used.
+						} else if !canRotate {
+							// Fixed key (explicit ID/name, session stickiness): always
+							// return the same key — *unless* it has been marked permanently
+							// dead this request. A pin has nothing behind it, so surface
+							// errAllKeysDead and the caller emits 502
+							// upstream_credentials_exhausted instead of burning the remaining
+							// retries on the same bad credential. A session's pool carries the
+							// rest of the eligible keys behind its key, so the request moves to
+							// the same pick a rotating pool makes among them (pickFromRotatingPool),
+							// as one without a session would. The session then binds to the key
+							// that served.
+							fixedKey := supportedKeys[0]
+							rest := supportedKeys[1:]
+							provKey := provider.GetProviderKey()
+							mdl := model
+							keyProvider = func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error) {
+								if !deadKeyIDs[fixedKey.ID] {
+									return fixedKey, nil
+								}
+								return bifrost.pickFromRotatingPool(req.Context, rest, provKey, mdl, usedKeyIDs, deadKeyIDs)
+							}
+						} else {
+							// Rotating pool: weighted selection with per-cycle exclusion.
+							// Captures supportedKeys, bifrost.keySelector, provider/model by value.
+							pool := supportedKeys
+							provKey := provider.GetProviderKey()
+							mdl := model
+							keyProvider = func(usedKeyIDs, deadKeyIDs map[string]bool) (schemas.Key, error) {
+								return bifrost.pickFromRotatingPool(req.Context, pool, provKey, mdl, usedKeyIDs, deadKeyIDs)
+							}
+						}
+					}
+				}
+
+				// Typed but opaque chat state cannot cross credentials on a quota retry.
+				// Preserve native permanent-key walks by delegating only after the pinned
+				// key is marked dead; rate limits keep using the original key.
+				sessionID, _ := req.Context.Value(schemas.BifrostContextKeySessionID).(string)
+				if bifrost.stickyQuotaFailover && schemas.IsSessionAffinityActive(req.Context) && sessionID != "" &&
+					keyProvider != nil && (req.RequestType == schemas.ChatCompletionRequest || req.RequestType == schemas.ChatCompletionStreamRequest) &&
+					req.BifrostRequest.ChatRequest != nil && !stickyChatPayloadEligible(req.BifrostRequest.ChatRequest) {
+					selectInitial := keyProvider
+					var pinned *schemas.Key
+					keyProvider = func(used, dead map[string]bool) (schemas.Key, error) {
+						if pinned == nil || dead[pinned.ID] {
+							key, err := selectInitial(used, dead)
+							if err != nil {
+								return schemas.Key{}, err
+							}
+							pinned = &key
+							return key, nil
+						}
+						return *pinned, nil
 					}
 				}
 			}
@@ -8672,7 +8772,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					})
 				}
 				return streamCh, streamErr
-			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger)
+			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger, retryObserver)
 		} else {
 			result, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
@@ -8702,7 +8802,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					return bifrost.runInjectedTools(provider, config, req, k, injectedTools)
 				}
 				return bifrost.handleProviderRequest(provider, config, req, k, keys)
-			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger)
+			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger, retryObserver)
 			if bifrostError != nil && req.RequestType == schemas.ListModelsRequest {
 				if fallback := bifrost.lastKnownListModelsResponse(req.Context, provider.GetProviderKey(), req.BifrostRequest.ListModelsRequest, bifrostError); fallback != nil {
 					result, bifrostError = fallback, nil
@@ -9067,6 +9167,7 @@ func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
 }
 
 func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+	r = prepareStatelessReasoningReplay(ctx, config, r)
 	r = restoreResponsesBillingHeader(ctx, provider.GetProviderKey(), r)
 	r = promptCacheResponsesRequest(ctx, config, provider.GetProviderKey(), r)
 	if r == nil {

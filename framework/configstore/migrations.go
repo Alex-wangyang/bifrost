@@ -17045,8 +17045,8 @@ func migrationAddMCPClientDiscoveredResourcesPromptsColumns(ctx context.Context,
 	return nil
 }
 
-// migrationAddMCPClientExposeListsColumns adds the prompts and resources allow-lists. Existing rows
-// keep them empty, which exposes everything, as before.
+// migrationAddMCPClientExposeListsColumns adds the prompts and resources allow-lists. Existing
+// clients with missing or empty values become tools-only; explicit policies are preserved.
 func migrationAddMCPClientExposeListsColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_mcp_client_expose_lists_columns"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -17071,6 +17071,9 @@ func mcpClientExposeListsColumnsMigration(ctx context.Context, migrationName str
 			for _, column := range []string{"prompts_to_expose_json", "resources_to_expose_json"} {
 				if err := addColumnIfNotExists(tx, logger, &tables.TableMCPClient{}, column); err != nil {
 					return err
+				}
+				if err := tx.Exec("UPDATE config_mcp_clients SET "+column+" = ? WHERE "+column+" IS NULL OR "+column+" = ''", "[]").Error; err != nil {
+					return fmt.Errorf("failed to restrict legacy MCP client %s: %w", column, err)
 				}
 			}
 			return nil

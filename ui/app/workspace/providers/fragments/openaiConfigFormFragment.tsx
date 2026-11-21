@@ -29,6 +29,7 @@ export function OpenAIConfigFormFragment({ provider }: OpenAIConfigFormFragmentP
 		reValidateMode: "onChange",
 		defaultValues: {
 			disable_store: provider.openai_config?.disable_store ?? false,
+			omit_replay_reasoning_ids_for_models: provider.openai_config?.omit_replay_reasoning_ids_for_models,
 		},
 	});
 
@@ -39,14 +40,16 @@ export function OpenAIConfigFormFragment({ provider }: OpenAIConfigFormFragmentP
 	useEffect(() => {
 		form.reset({
 			disable_store: provider.openai_config?.disable_store ?? false,
+			omit_replay_reasoning_ids_for_models: provider.openai_config?.omit_replay_reasoning_ids_for_models,
 		});
-	}, [form, provider.name, provider.openai_config?.disable_store]);
+	}, [form, provider.name, provider.openai_config?.disable_store, provider.openai_config?.omit_replay_reasoning_ids_for_models]);
 
 	const onSubmit = (data: OpenAIConfigFormSchema) => {
 		updateProvider(
 			buildProviderUpdatePayload(provider, {
 				openai_config: {
 					disable_store: data.disable_store,
+					omit_replay_reasoning_ids_for_models: data.omit_replay_reasoning_ids_for_models,
 				},
 			}),
 		)

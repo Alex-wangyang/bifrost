@@ -293028,8 +293028,8 @@
           }
         }
       ]
-    }
-,
+    },
+
     {
       "name": "285. Relays: access, governance and pricing against a local upstream (relays-e2e) [SERIAL]",
       "description": "End-to-end coverage for Relays (/relay/{name}/{path}), raw HTTP relays to non-LLM APIs. Every relay in the shared profile (tests/integrations/python/config.json, harness-relay-*) points at the local upstream fixture tests/e2e/api/runners/relay-upstream-fixture.mjs on 127.0.0.1:8783, which make run-provider-harness-test starts before the gateway. No third-party API is called, so the folder costs nothing to run. To run the fixture elsewhere, change the harness-relay-* base_url entries in that profile and pass the same address as --env-var relayUpstreamUrl=...; the variable alone only moves where the scripts read hit counts, not where the gateway sends traffic.\n\nEach relay request mints its own id in its pre-request script and sends it as x-request-id, which the Relay Logs row records as request_id (read back through GET /api/relay-logs?request_id=), and as ?tag=, which the fixture counts, so a refused call can be proven never to have reached the upstream.\n\nFixtures: harness-relay-pricing (bearer credential, $0.001 fee + usage.credits x $0.008, route overrides, header matchers on x-tier, a stream, a disabled route), harness-relay-alpha (header credential X-Upstream-Key, $0.002 fee), harness-relay-beta (query credential api_key, skip_route_check, $0.003 fee). Keys: vk-harness-relay-none (no relay access), vk-harness-relay-all (granted all three harness relays), vk-harness-relay-alpha (granted harness-relay-alpha only), vk-harness-relay-budget (granted harness-relay-pricing, one daily budget of $0.05). The rate-limit rows create and delete their own key, since a config-declared request window cannot be reset between runs; the budget rows reset the config key's budget usage first.\n\n[SERIAL]: the rows run in order (budget and rate-limit counters, log polling) and name no provider, so no provider fork would select them; the serial pass runs them alone against the gateway. Run with FEATURE=relays-e2e.",
@@ -346502,6 +346502,467 @@
                 "v1",
                 "videos"
               ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "328. Stateless reasoning replay compatibility (replay-compat fixture)",
+      "description": "OFFLINE ONLY. Requires tests/e2e/api/fixtures/replay-compat-server.py and two isolated custom OpenAI provider configurations pointing at its loopback endpoint: exact resolved model allowlist enabled versus absent. Set replayCompatFixture=enabled and replayCompatEnabledModel/replayCompatDisabledModel to those provider/model routes. Checks first-attempt normalization, default-off reactive repair, and stream behavior. Unset fixtures skip and do not count as acceptance. The OpenAI drop-in stream also pins empty truncation and missing message-content defaults. Also configure one native opencode-go provider against the same loopback fixture with openai_config.omit_replay_reasoning_ids_for_models=[\"muse-spark-1.3-contributor\"] and set replayCompatNativeModel to opencode-go/muse-spark-1.3-contributor.",
+      "item": [
+        {
+          "name": "openai muse-spark-1.3 unary - replay-compat replay compatibility",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('replayCompatFixture') !== 'enabled') { pm.execution.skipRequest(); return; }",
+                  "if (!pm.variables.get('replayCompatEnabledModel')) { throw new Error('isolated replay compatibility model required'); }",
+                  "pm.variables.set('replayCompatNonce', pm.variables.replaceIn('{{$guid}}')); "
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('fixture accepts replay', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "pm.test('exact upstream attempt count', function () { pm.expect(pm.response.text()).to.include('replay_attempts=1'); });",
+                  "pm.test('no rejected reference error', function () { pm.expect(pm.response.text()).not.to.include('Referenced reasoning item'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{replayCompatEnabledModel}}\",\n  \"store\": false,\n  \"stream\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_preserved\",\n      \"role\": \"user\",\n      \"content\": \"{{replayCompatNonce}}\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_expired\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"prior reasoning\"\n        }\n      ],\n      \"encrypted_content\": \"fixture-ciphertext\"\n    }\n  ],\n  \"max_output_tokens\": 16\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai muse-spark-1.3 stream - replay-compat replay compatibility",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('replayCompatFixture') !== 'enabled') { pm.execution.skipRequest(); return; }",
+                  "if (!pm.variables.get('replayCompatEnabledModel')) { throw new Error('isolated replay compatibility model required'); }",
+                  "pm.variables.set('replayCompatNonce', pm.variables.replaceIn('{{$guid}}')); "
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('fixture accepts replay', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "pm.test('exact upstream attempt count', function () { pm.expect(pm.response.text()).to.include('replay_attempts=1'); });",
+                  "pm.test('no rejected reference error', function () { pm.expect(pm.response.text()).not.to.include('Referenced reasoning item'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{replayCompatEnabledModel}}\",\n  \"store\": false,\n  \"stream\": true,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_preserved\",\n      \"role\": \"user\",\n      \"content\": \"{{replayCompatNonce}}\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_expired\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"prior reasoning\"\n        }\n      ],\n      \"encrypted_content\": \"fixture-ciphertext\"\n    }\n  ],\n  \"max_output_tokens\": 16\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai muse-spark-1.3 default-off - replay-compat replay compatibility",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('replayCompatFixture') !== 'enabled') { pm.execution.skipRequest(); return; }",
+                  "if (!pm.variables.get('replayCompatDisabledModel')) { throw new Error('isolated replay compatibility model required'); }",
+                  "pm.variables.set('replayCompatNonce', pm.variables.replaceIn('{{$guid}}')); "
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('fixture accepts replay', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "pm.test('exact upstream attempt count', function () { pm.expect(pm.response.text()).to.include('replay_attempts=2'); });",
+                  "pm.test('no rejected reference error', function () { pm.expect(pm.response.text()).not.to.include('Referenced reasoning item'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{replayCompatDisabledModel}}\",\n  \"store\": false,\n  \"stream\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_preserved\",\n      \"role\": \"user\",\n      \"content\": \"{{replayCompatNonce}}\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_expired\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"prior reasoning\"\n        }\n      ],\n      \"encrypted_content\": \"fixture-ciphertext\"\n    }\n  ],\n  \"max_output_tokens\": 16\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai muse-spark-1.3 drop-in stream - replay-compat Responses stream defaults #6460",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('replayCompatFixture') !== 'enabled') { pm.execution.skipRequest(); return; }",
+                  "if (!pm.variables.get('replayCompatEnabledModel')) { throw new Error('isolated replay compatibility model required'); }",
+                  "pm.variables.set('replayCompatNonce', pm.variables.replaceIn('{{$guid}}')); "
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('fixture accepts replay', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "pm.test('exact upstream attempt count', function () { pm.expect(pm.response.text()).to.include('replay_attempts=1'); });",
+                  "pm.test('no rejected reference error', function () { pm.expect(pm.response.text()).not.to.include('Referenced reasoning item'); });",
+                  "var events = pm.response.text().split(/\\r?\\n/).filter(function (line) { return line.indexOf('data: ') === 0 && line !== 'data: [DONE]'; }).map(function (line) { return JSON.parse(line.slice(6)); });",
+                  "pm.test('empty upstream truncation defaults - PR #6454', function () { var created = events.filter(function (e) { return e.type === 'response.created'; })[0]; pm.expect(created).to.exist; pm.expect(created.response.truncation).to.equal('disabled'); });",
+                  "pm.test('missing message content defaults - PR #6456', function () { var added = events.filter(function (e) { return e.type === 'response.output_item.added'; })[0]; pm.expect(added).to.exist; pm.expect(added.item.content).to.be.an('array').that.is.empty; });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{replayCompatEnabledModel}}\",\n  \"store\": false,\n  \"stream\": true,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_preserved\",\n      \"role\": \"user\",\n      \"content\": \"{{replayCompatNonce}}\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_expired\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"prior reasoning\"\n        }\n      ],\n      \"encrypted_content\": \"fixture-ciphertext\"\n    }\n  ],\n  \"max_output_tokens\": 16\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "opencode-go muse-spark-1.3 native - replay compatibility",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('replayCompatFixture') !== 'enabled') { pm.execution.skipRequest(); return; }",
+                  "if (!pm.variables.get('replayCompatNativeModel')) { throw new Error('isolated native opencode-go fixture model required'); }",
+                  "pm.variables.set('replayCompatNativeNonce', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('native fixture request succeeds', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var body = pm.response.json();",
+                  "var message = (body.output || []).filter(function (item) { return item.type === 'message'; })[0];",
+                  "var text = ((message || {}).content || []).map(function (part) { return part.text || ''; }).join('');",
+                  "pm.test('native reasoning replay succeeds on first upstream attempt', function () { pm.expect(text, 'body: ' + pm.response.text()).to.include('replay_attempts=1'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{replayCompatNativeModel}}\",\n  \"store\": false,\n  \"stream\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_preserved\",\n      \"role\": \"user\",\n      \"content\": \"{{replayCompatNativeNonce}}\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_expired\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"prior reasoning\"\n        }\n      ],\n      \"encrypted_content\": \"fixture-ciphertext\"\n    }\n  ],\n  \"max_output_tokens\": 16\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "329. Sticky Chat quota failover (offline fixture only)",
+      "description": "OFFLINE ONLY. Start Bifrost with BIFROST_ENABLE_STICKY_KEY_QUOTA_FAILOVER=true and configure stickyQuotaModel to an isolated custom OpenAI provider with two eligible keys. The fixture returns sticky-quota-key-a for a successful sticky-quota-prime input using key A, returns HTTP 429 quota for sticky-quota-probe using key A, and returns sticky-quota-key-b for key B. Set max_retries=1 and stickyQuotaFixture=enabled to run. Never target production or paid provider keys.",
+      "item": [
+        {
+          "name": "openai chat unary - prime sticky session on key A",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('stickyQuotaFixture') !== 'enabled') { pm.execution.skipRequest(); return; }",
+                  "if (!pm.variables.get('stickyQuotaModel')) { throw new Error('isolated sticky quota fixture model required'); }",
+                  "if (!pm.collectionVariables.get('stickyQuotaSession')) { pm.collectionVariables.set('stickyQuotaSession', 'sticky-unary-' + pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('session primed on key A', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); pm.expect(pm.response.json().choices[0].message.content).to.equal('sticky-quota-key-a'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "x-bf-session-id", "value": "{{stickyQuotaSession}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{stickyQuotaModel}}\",\n  \"messages\": [{\"role\": \"user\", \"content\": \"sticky-quota-prime\"}],\n  \"stream\": false\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "chat", "completions"]
+            }
+          }
+        },
+        {
+          "name": "openai chat unary - sticky quota alternate",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('stickyQuotaFixture') !== 'enabled') { pm.execution.skipRequest(); return; }",
+                  "if (!pm.variables.get('stickyQuotaModel')) { throw new Error('isolated sticky quota fixture model required'); }",
+                  "if (!pm.collectionVariables.get('stickyQuotaSession')) { pm.collectionVariables.set('stickyQuotaSession', 'sticky-unary-' + pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('alternate key completes unary chat', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); pm.expect(pm.response.json().choices[0].message.content).to.equal('sticky-quota-key-b'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "x-bf-session-id", "value": "{{stickyQuotaSession}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{stickyQuotaModel}}\",\n  \"messages\": [{\"role\": \"user\", \"content\": \"sticky-quota-probe\"}],\n  \"stream\": false\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "chat", "completions"]
+            }
+          }
+        },
+        {
+          "name": "openai chat unary - prime stream session on key A",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('stickyQuotaFixture') !== 'enabled') { pm.execution.skipRequest(); return; }",
+                  "if (!pm.variables.get('stickyQuotaModel')) { throw new Error('isolated sticky quota fixture model required'); }",
+                  "if (!pm.collectionVariables.get('stickyQuotaStreamSession')) { pm.collectionVariables.set('stickyQuotaStreamSession', 'sticky-stream-' + pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('stream session primed on key A', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); pm.expect(pm.response.json().choices[0].message.content).to.equal('sticky-quota-key-a'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "x-bf-session-id", "value": "{{stickyQuotaStreamSession}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{stickyQuotaModel}}\",\n  \"messages\": [{\"role\": \"user\", \"content\": \"sticky-quota-prime\"}],\n  \"stream\": false\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "chat", "completions"]
+            }
+          }
+        },
+        {
+          "name": "openai chat stream - sticky quota alternate",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('stickyQuotaFixture') !== 'enabled') { pm.execution.skipRequest(); return; }",
+                  "if (!pm.variables.get('stickyQuotaModel')) { throw new Error('isolated sticky quota fixture model required'); }",
+                  "if (!pm.collectionVariables.get('stickyQuotaStreamSession')) { pm.collectionVariables.set('stickyQuotaStreamSession', 'sticky-stream-' + pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('alternate key completes streamed chat', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); pm.expect(pm.response.text()).to.include('sticky-quota-key-b'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "x-bf-session-id", "value": "{{stickyQuotaStreamSession}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{stickyQuotaModel}}\",\n  \"messages\": [{\"role\": \"user\", \"content\": \"sticky-quota-probe\"}],\n  \"stream\": true\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "chat", "completions"]
             }
           }
         }

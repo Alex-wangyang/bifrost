@@ -11,6 +11,37 @@ import { createHTTPClientData } from "../mcp-registry/mcp-registry.data";
 test.describe("Provider Settings", () => {
   test.describe.configure({ mode: "serial" });
 
+  test("should preserve replay model allowlist when saving API structure", async ({ page, providersPage, providerSettingsPage }) => {
+    const provider = `e2e-replay-${Date.now()}`;
+    const models = ["fixture-replay-model"];
+    const created = await page.request.post("/api/providers", {
+      data: {
+        provider,
+        network_config: { base_url: "http://127.0.0.1:9", max_retries: 0, default_request_timeout_in_seconds: 1 },
+        custom_provider_config: { base_provider_type: "openai", is_key_less: true, allowed_requests: { responses: true, responses_stream: true, list_models: true }, omit_replay_reasoning_ids_for_models: models },
+      },
+    });
+    expect(created.ok(), await created.text()).toBe(true);
+    try {
+      await providersPage.goto();
+      await providersPage.selectProvider(provider);
+      await providerSettingsPage.openConfigSheet();
+      await page.getByTestId("provider-tab-api-structure").click();
+      await page.locator("#does-not-send-done-marker").click();
+      const saved = page.waitForResponse((response) => response.request().method() === "PUT" && response.url().endsWith(`/api/providers/${provider}`), { timeout: 10000 });
+      await page.getByRole("button", { name: "Save API Structure Configuration", exact: true }).click();
+      expect((await saved).ok()).toBe(true);
+      const response = await page.request.get(`/api/providers/${provider}`);
+      expect(response.ok(), await response.text()).toBe(true);
+      const config = await response.json();
+      expect(config.custom_provider_config.omit_replay_reasoning_ids_for_models).toEqual(models);
+      expect(config.custom_provider_config.does_not_send_done_marker).toBe(true);
+    } finally {
+      const deleted = await page.request.delete(`/api/providers/${provider}`);
+      expect(deleted.ok(), await deleted.text()).toBe(true);
+    }
+  });
+
   test.describe("Provider Configuration", () => {
     test.beforeEach(async ({ providersPage }) => {
       await providersPage.goto();

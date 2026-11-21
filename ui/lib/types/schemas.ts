@@ -1180,6 +1180,18 @@ export const proxyFormConfigSchema = z
 // OpenAI Config tab
 export const openaiConfigFormSchema = z.object({
 	disable_store: z.boolean(),
+	omit_replay_reasoning_ids_for_models: z
+		.array(
+			z
+				.string()
+				.min(1)
+				.max(256)
+				.regex(/^[^\s*?]+$/)
+				.refine((model) => new TextEncoder().encode(model).byteLength <= 256),
+		)
+		.max(64)
+		.refine((models) => new Set(models).size === models.length)
+		.optional(),
 });
 
 export type OpenAIConfigFormSchema = z.infer<typeof openaiConfigFormSchema>;
@@ -1379,9 +1391,24 @@ export const allowedRequestsSchema = z.object({
 	live: z.boolean().optional(),
 });
 
+// Keep the operator allowlist aligned with Go's bounded exact model-name rules.
+const omitReplayReasoningIDsForModelsSchema = z
+	.array(
+		z
+			.string()
+			.min(1)
+			.max(256)
+			.regex(/^[^*?\r\n\t]+$/)
+			.refine((model) => model.trim() === model && new TextEncoder().encode(model).byteLength <= 256),
+	)
+	.max(64)
+	.refine((models) => new Set(models).size === models.length)
+	.optional();
+
 // Custom provider config schema
 export const customProviderConfigSchema = z
 	.object({
+		omit_replay_reasoning_ids_for_models: omitReplayReasoningIDsForModelsSchema,
 		base_provider_type: knownProviderSchema,
 		is_key_less: z.boolean().optional(),
 		does_not_send_done_marker: z.boolean().optional(),
@@ -1405,6 +1432,7 @@ export const customProviderConfigSchema = z
 // Form-specific custom provider config schema
 export const formCustomProviderConfigSchema = z
 	.object({
+		omit_replay_reasoning_ids_for_models: omitReplayReasoningIDsForModelsSchema,
 		base_provider_type: z.string().min(1, msg("validation.baseProviderTypeIsRequired")),
 		is_key_less: z.boolean().optional(),
 		does_not_send_done_marker: z.boolean().optional(),

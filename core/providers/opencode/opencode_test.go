@@ -54,6 +54,58 @@ func TestOpencodeProviderConstructors(t *testing.T) {
 	})
 }
 
+func TestNativeOpencodeReplayRejectsCustomProviderConfig(t *testing.T) {
+	config := &schemas.ProviderConfig{
+		OpenAIConfig: &schemas.OpenAIConfig{
+			OmitReplayReasoningIDsForModels: []string{"muse-spark-1.3-contributor"},
+		},
+		CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
+	}
+	if _, err := NewOpencodeGoProvider(config, nil); err == nil {
+		t.Fatal("native OpenCode replay allowlist must not be combined with custom-provider config")
+	}
+}
+
+func TestNativeOpencodeReplayCompatibilityOptionIsProviderAware(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		provider  schemas.ModelProvider
+		allowlist []string
+		wantError bool
+	}{
+		{name: "Go accepts exact model", provider: schemas.OpencodeGo, allowlist: []string{"muse-spark-1.3-contributor"}},
+		{name: "Go rejects wildcard", provider: schemas.OpencodeGo, allowlist: []string{"*"}, wantError: true},
+		{name: "Go rejects whitespace", provider: schemas.OpencodeGo, allowlist: []string{"muse spark"}, wantError: true},
+		{name: "Zen rejects native option", provider: schemas.OpencodeZen, allowlist: []string{"muse-spark-1.3-contributor"}, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]interface{}{
+				"openai_config": map[string]interface{}{"omit_replay_reasoning_ids_for_models": tc.allowlist},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config schemas.ProviderConfig
+			if err := json.Unmarshal(raw, &config); err != nil {
+				t.Fatal(err)
+			}
+			var provider *opencodeProvider
+			var constructErr error
+			if tc.provider == schemas.OpencodeGo {
+				provider, constructErr = NewOpencodeGoProvider(&config, nil)
+			} else {
+				provider, constructErr = NewOpencodeZenProvider(&config, nil)
+			}
+			if (constructErr != nil) != tc.wantError {
+				t.Fatalf("constructor error = %v, wantError %v", constructErr, tc.wantError)
+			}
+			if !tc.wantError && provider == nil {
+				t.Fatal("valid native provider was not created")
+			}
+		})
+	}
+}
+
 // unsupportedOp represents an operation that opencodeProvider should reject.
 type unsupportedOp struct {
 	name        string

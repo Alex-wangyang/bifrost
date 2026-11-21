@@ -10371,6 +10371,33 @@ func TestExecuteRequestWithRetries_GrammarLimitRetriesOnceWithTool(t *testing.T)
 
 // TestExecuteRequestWithRetries_GrammarLimitRetryRunsOnce: a tool-path attempt that fails too returns
 // its own error, and the provider cannot re-mark it since it carries no outputConfig.
+func TestExecuteRequestWithRetries_GrammarLimitStickyObserverSkipsBackoff(t *testing.T) {
+	for _, requestType := range []schemas.RequestType{schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest} {
+		t.Run(string(requestType), func(t *testing.T) {
+			parent, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			config := createTestConfig(0, 3*time.Second, 3*time.Second)
+			calls := 0
+			handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+				calls++
+				if calls == 1 {
+					ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputGrammarRejected)
+					return "", grammarLimitError()
+				}
+				return "success", nil
+			}
+			result, err := executeRequestWithRetries(ctx, config, handler, nil, requestType,
+				schemas.Bedrock, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", grammarLimitRequest(requestType),
+				NewDefaultLogger(schemas.LogLevelError), &stickyKeyPlan{})
+			if err != nil || result != "success" || calls != 2 {
+				t.Fatalf("sticky observer delayed the structured-output payload repair: result=%q calls=%d err=%v", result, calls, err)
+			}
+		})
+	}
+}
+
 func TestExecuteRequestWithRetries_GrammarLimitRetryRunsOnce(t *testing.T) {
 	config := createTestConfig(0, time.Millisecond, time.Millisecond)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)

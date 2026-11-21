@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -620,13 +621,41 @@ func (ar *AllowedRequests) IsOperationAllowed(operation RequestType) bool {
 
 // CustomProviderConfig represent custom provider config
 type CustomProviderConfig struct {
-	CustomProviderKey     string                 `json:"-"`                                // Custom provider key, internally set by Bifrost
-	IsKeyLess             bool                   `json:"is_key_less"`                      // Whether the custom provider requires a key (not allowed for Bedrock)
-	BaseProviderType      ModelProvider          `json:"base_provider_type"`               // Base provider type
-	AllowedRequests       *AllowedRequests       `json:"allowed_requests,omitempty"`       // Allowed requests for the custom provider
-	RequestPathOverrides  map[RequestType]string `json:"request_path_overrides,omitempty"` // Mapping of request type to its custom path which will override the default path of the provider (not allowed for Bedrock)
-	DoesNotSendDoneMarker bool                   `json:"does_not_send_done_marker"`        // Upstream ends its SSE stream after finish_reason without sending data: [DONE]
-	WaitForUsage          bool                   `json:"wait_for_usage"`                   // With DoesNotSendDoneMarker, keep reading past finish_reason so the trailing usage-only chunk is not dropped (#7143). A silent upstream then ends on network_config.stream_idle_timeout_in_seconds
+	// Exact resolved model names for custom OpenAI Responses backends that need
+	// stateless encrypted reasoning replay without server-side item IDs.
+	OmitReplayReasoningIDsForModels []string               `json:"omit_replay_reasoning_ids_for_models,omitempty"`
+	CustomProviderKey               string                 `json:"-"`                                // Custom provider key, internally set by Bifrost
+	IsKeyLess                       bool                   `json:"is_key_less"`                      // Whether the custom provider requires a key (not allowed for Bedrock)
+	BaseProviderType                ModelProvider          `json:"base_provider_type"`               // Base provider type
+	AllowedRequests                 *AllowedRequests       `json:"allowed_requests,omitempty"`       // Allowed requests for the custom provider
+	RequestPathOverrides            map[RequestType]string `json:"request_path_overrides,omitempty"` // Mapping of request type to its custom path which will override the default path of the provider (not allowed for Bedrock)
+	DoesNotSendDoneMarker           bool                   `json:"does_not_send_done_marker"`        // Upstream ends its SSE stream after finish_reason without sending data: [DONE]
+	WaitForUsage                    bool                   `json:"wait_for_usage"`                   // With DoesNotSendDoneMarker, keep reading past finish_reason so the trailing usage-only chunk is not dropped (#7143). A silent upstream then ends on network_config.stream_idle_timeout_in_seconds
+}
+
+// ValidateReplayCompatibility validates the exact model allowlist used for
+// stateless reasoning replay. Invalid values fail closed at config boundaries.
+func (cpc *CustomProviderConfig) ValidateReplayCompatibility() error {
+	if cpc == nil || len(cpc.OmitReplayReasoningIDsForModels) == 0 {
+		return nil
+	}
+	if cpc.BaseProviderType != OpenAI {
+		return fmt.Errorf("omit_replay_reasoning_ids_for_models requires an openai base provider")
+	}
+	if len(cpc.OmitReplayReasoningIDsForModels) > 64 {
+		return fmt.Errorf("omit_replay_reasoning_ids_for_models supports at most 64 models")
+	}
+	seen := make(map[string]bool, len(cpc.OmitReplayReasoningIDsForModels))
+	for _, model := range cpc.OmitReplayReasoningIDsForModels {
+		if strings.TrimSpace(model) != model || model == "" || len(model) > 256 || strings.ContainsAny(model, "*?\r\n\t") {
+			return fmt.Errorf("omit_replay_reasoning_ids_for_models requires bounded exact model names without wildcards or surrounding whitespace")
+		}
+		if seen[model] {
+			return fmt.Errorf("omit_replay_reasoning_ids_for_models requires unique model names")
+		}
+		seen[model] = true
+	}
+	return nil
 }
 
 // IsOperationAllowed checks if a specific operation is allowed for this custom provider
@@ -719,9 +748,35 @@ type InjectedTool struct {
 // InjectedToolNameWebSearch is the injected tool name that replaces native web search.
 const InjectedToolNameWebSearch = "web_search"
 
-// OpenAIConfig holds OpenAI Responses API configuration, honoured by the OpenAI and Fireworks providers.
+// OpenAIConfig holds OpenAI Responses API configuration and the native OpenCode Go replay option.
 type OpenAIConfig struct {
-	DisableStore bool `json:"disable_store"` // When true, forces store=false on outgoing OpenAI and Fireworks Responses requests (default: false)
+	DisableStore                    bool     `json:"disable_store"` // When true, forces store=false on outgoing OpenAI and Fireworks Responses requests (default: false)
+	OmitReplayReasoningIDsForModels []string `json:"omit_replay_reasoning_ids_for_models,omitempty"`
+}
+
+// ValidateReplayCompatibility validates the native OpenCode Go exact-model
+// allowlist. An empty list is default-off and is valid for every provider.
+func (config *OpenAIConfig) ValidateReplayCompatibility(provider ModelProvider) error {
+	if config == nil || len(config.OmitReplayReasoningIDsForModels) == 0 {
+		return nil
+	}
+	if provider != OpencodeGo {
+		return fmt.Errorf("omit_replay_reasoning_ids_for_models is only supported for opencode-go")
+	}
+	if len(config.OmitReplayReasoningIDsForModels) > 64 {
+		return fmt.Errorf("omit_replay_reasoning_ids_for_models supports at most 64 models")
+	}
+	seen := make(map[string]struct{}, len(config.OmitReplayReasoningIDsForModels))
+	for _, model := range config.OmitReplayReasoningIDsForModels {
+		if model == "" || len(model) > 256 || strings.ContainsAny(model, "*?") || strings.IndexFunc(model, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("omit_replay_reasoning_ids_for_models requires bounded exact model names without wildcards or whitespace")
+		}
+		if _, ok := seen[model]; ok {
+			return fmt.Errorf("omit_replay_reasoning_ids_for_models requires unique model names")
+		}
+		seen[model] = struct{}{}
+	}
+	return nil
 }
 
 func (config *ProviderConfig) CheckAndSetDefaults() {
